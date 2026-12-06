@@ -16,8 +16,37 @@ patches/0001-route-d-delta.patch and covers, in five files:
   src/gpu/gemm_staged.comp  STAGED_WALK_Y: a column-first block walk for drivers
                           that start workgroups Y fastest (Intel on Windows)
 
-Everything else in this subtree — the Present/queue hook, the injector, the
-harnesses under tools/, the gate, and the log — is this project's own work, and is
-offered under the same Apache-2.0 terms.
+Everything else in this subtree — the Present/queue hook, the injector, the gate
+and the log — is this project's own work, and is offered under the same Apache-2.0
+terms. The harnesses under tools/ are this project's own work too, except the two
+files that derive from MLX-DLSS, listed at the end of this file.
 
 Model weights, NVIDIA DLLs and Intel runtime binaries are not part of this tree.
+
+## Third-party code the harnesses use
+
+MLX-DLSS, https://github.com/iamwavecut/MLX-DLSS — Apache License 2.0,
+Copyright 2026 MLX-DLSS contributors. Taken at commit
+7870371e8bf6c03967213f1a5d40db6c5a3bee38 (2026-10-17). It is not vendored here
+(`mlx-dlss/` is git-ignored): clone it beside this subtree to run the paths that
+need it.
+
+What was taken, and what was changed:
+
+  port/nr_topology.h   a C translation of python/mlxdlss/topology.py's block table
+                       (HT (4,4,6,8,8) = 71 blocks, SMALL (2,2,2,2,2) = 31).
+                       Changed: reduced to a static enum and table; the Python
+                       class hierarchy, geometry helpers and validation are not
+                       carried over.
+  tools/nr_oracle.py   the thin wrapper that runs MLX-DLSS's forward and
+                       substitutes one connection rule (the level skip takes the
+                       transition block's published output). Changed: that rule,
+                       plus the head and output plumbing.
+  tools/parity.py      calls into it at run time through `--mlxdlss`; no code
+                       copied.
+  port/dump_ref.py     imports python/mlxdlss/topology.py; no code copied.
+
+MLX-DLSS's own NOTICE additionally carries MLX Swift (MIT, Copyright (c) 2023
+ml-explore) and Swift Numerics and Swift Argument Parser (Apache-2.0); none of the
+three is redistributed here. Weights extracted with its tools are not part of this
+tree either.

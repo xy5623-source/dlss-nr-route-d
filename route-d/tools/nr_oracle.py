@@ -4,6 +4,12 @@ transition block's published output, where MLX-DLSS merges the block before it.
 This is the oracle the C graph should be measured against: block for block the two
 implementations agree to rounding, and this is the one connection where the C follows the
 vendor capture instead of MLX-DLSS. `parity.py --oracle c` runs the Python side through it.
+
+Attribution: the network and the forward this wraps are MLX-DLSS,
+https://github.com/iamwavecut/MLX-DLSS (Apache License 2.0, Copyright 2026 MLX-DLSS
+contributors), used at 7870371e8bf6c03967213f1a5d40db6c5a3bee38. This file is only the
+wrapper that substitutes the C graph's skip rule. MLX-DLSS is not vendored here (see
+.gitignore), so clone it beside the tree and point --mlxdlss at it to run this.
 """
 import numpy as np
 import torch

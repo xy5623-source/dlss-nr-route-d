@@ -77,7 +77,9 @@ tools\check.ps1
 
 Weights are not distributed here. `NR_WEIGHTS` (network A) and
 `NR_WEIGHTS_SMALL` (network B) take the safetensors you extracted from your own
-`nvngx_dlssnr.dll`; see the upstream project for how that extraction works.
+`nvngx_dlssnr.dll`; see the upstream project for how that extraction works. The
+safetensors this tree was developed against were extracted with MLX-DLSS's
+`mlxdlss-weights` (see `NOTICE`).
 
 ## Licence and attribution
 
@@ -85,3 +87,7 @@ This subtree extends an Apache-2.0 project; it is distributed under the same
 licence, and the repository root carries that project's `LICENSE` and `NOTICE`.
 See `NOTICE` here for what was changed and by whom. Model weights and NVIDIA
 binaries are not part of this tree and are not redistributed.
+
+The reference-model harnesses (`tools/nr_oracle.py`, `tools/parity.py`,
+`port/dump_ref.py`) call into MLX-DLSS (Apache-2.0), which is not vendored here;
+`NOTICE` records the commit used and exactly what was taken from it.

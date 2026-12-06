@@ -4,6 +4,13 @@
  *
  * This is step 0 of porting the SMALL graph into libnr_frame: the C graph
  * hard-codes 71 and the HT stage boundaries, so it needs this table first.
+ *
+ * Source: MLX-DLSS, https://github.com/iamwavecut/MLX-DLSS (Apache License 2.0,
+ * Copyright 2026 MLX-DLSS contributors), python/mlxdlss/topology.py at
+ * 7870371e8bf6c03967213f1a5d40db6c5a3bee38. Changed: translated to a C enum and
+ * static table, reduced to the families and ranges this port needs; the Python
+ * class hierarchy, geometry helpers and validation are not carried over. See
+ * NOTICE for the full statement.
  */
 #ifndef NR_TOPOLOGY_H
 #define NR_TOPOLOGY_H
