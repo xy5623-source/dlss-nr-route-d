@@ -34,7 +34,7 @@ static const UINT                 SRC_W = 64, SRC_H = 64;
 static void slog(const char *fmt, ...) {
     if (!g_log[0]) {
         const char *p = getenv("SIM_LOG");
-        snprintf(g_log, sizeof g_log, "%s", (p && p[0]) ? p : "F:\\DS_WorkS\\dlss-nr\\logs\\overlay_sim.log");
+        snprintf(g_log, sizeof g_log, "%s", (p && p[0]) ? p : "overlay_sim.log");
     }
     FILE *f = fopen(g_log, "a");
     if (!f) return;

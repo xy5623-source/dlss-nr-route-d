@@ -24,11 +24,14 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TAG = os.path.join(ROOT, "tmp-upstream", "v0.0.1.3")
-DLL = r"F:\dl\dlss5\nvngx_dlssnr.dll"
+DLL = os.environ.get("NR_NVNGX_DLL", "")
 WEIGHTS = {
-    "A": r"F:\DS_WorkS\dlss-nr\dlss-nr-windows-0.0.1.2\work\mlxw\dlssnr-logical.safetensors",
-    "B": os.path.join(ROOT, "small", "small-logical.safetensors"),
+    "A": os.environ.get("NR_WEIGHTS", ""),
+    "B": os.environ.get("NR_WEIGHTS_SMALL", os.path.join(ROOT, "small", "small-logical.safetensors")),
 }
+if not DLL or not WEIGHTS["A"]:
+    print("set NR_NVNGX_DLL (the nvngx_dlssnr.dll to decode) and NR_WEIGHTS (the HT safetensors) first")
+    raise SystemExit(2)
 MLX = os.path.join(ROOT, "mlx-dlss", "python")
 
 

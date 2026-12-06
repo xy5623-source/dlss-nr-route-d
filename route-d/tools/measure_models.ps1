@@ -17,9 +17,13 @@ param(
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
+$ht = $env:NR_WEIGHTS
+if (-not $ht) { Write-Host "NR_WEIGHTS is not set: point it at the HT safetensors you extracted"; exit 2 }
+$sm = $env:NR_WEIGHTS_SMALL
+if (-not $sm) { $sm = Join-Path $root "small\small-logical.safetensors" }
 $paths = @{
-    ht    = "F:\DS_WorkS\dlss-nr\dlss-nr-windows-0.0.1.2\work\mlxw\dlssnr-logical.safetensors"
-    small = Join-Path $root "small\small-logical.safetensors"
+    ht    = $ht
+    small = $sm
 }
 $log = Join-Path $root "tmp-parity\measure.log"
 

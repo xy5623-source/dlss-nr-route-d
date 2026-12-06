@@ -4,8 +4,10 @@ param([string]$Model = "ht", [int]$Seconds = 8, [string]$Scale = "0.4", [string]
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
-$ht = "F:\DS_WorkS\dlss-nr\dlss-nr-windows-0.0.1.2\work\mlxw\dlssnr-logical.safetensors"
-$small = Join-Path $root "small\small-logical.safetensors"
+$ht = $env:NR_WEIGHTS
+if (-not $ht) { Write-Host "NR_WEIGHTS is not set: point it at the HT safetensors you extracted"; exit 2 }
+$small = $env:NR_WEIGHTS_SMALL
+if (-not $small) { $small = Join-Path $root "small\small-logical.safetensors" }
 $log = Join-Path $root "tmp-parity\smoke_$Model.log"
 New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
 Remove-Item $log -ErrorAction SilentlyContinue

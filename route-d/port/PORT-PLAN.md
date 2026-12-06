@@ -24,14 +24,14 @@
 
 复现：
 ```powershell
-cd F:\DS_WorkS\dlss-nr\route-d\port
+cd <this tree>\port
 cmd /c build.bat
 python dump_ref.py
 .\topo_dump.exe > ref_c.txt
 Compare-Object (Get-Content ref_py.txt) (Get-Content ref_c.txt)   # 应为空
 ```
 
-## 阶段 1 ✅ 已完成（2026-10-24，见 `LOG.md` 第十轮）
+## 阶段 1 ✅ 已完成（2026-10-24）
 
 实际改动（`upstream/src/ref/nr_frame.c`，+73/−23）：新增 `weights_block_count()`（深度由文件里的
 `block<N>.` 自己声明）；prepare 循环/post 块派生、open 的 post 权重、close 循环全部按 `count` 走；
@@ -46,13 +46,13 @@ Compare-Object (Get-Content ref_py.txt) (Get-Content ref_c.txt)   # 应为空
   用 `nr_topology_init` 生成表；表长替代所有 71 常量。
 - 小网络 281 张量（HT 649）命名规则一致（`blockN.layerM.*`），但 split 块层数不同
   （SMALL 的块 9–21 是 4–5 子层，见 `small/README.md`），加载器需按层数遍历而非写死。
-- 已确认的第一处坑（2026-10-24 实测，见 `LOG.md` 第九轮）：prepare 末尾的 head/merge 派生把 post 块
+- 已确认的第一处坑（2026-10-24 实测）：prepare 末尾的 head/merge 派生把 post 块
   写死成 `block70`（`nr_frame.c:1162–1191`），SMALL 的 post 块是 `block30`，所以会报
   "the edge weights are missing"。先改这里成 `topo->count-1`。
 - 验收：`tools/nrprepare.exe small\small-logical.safetensors out.safetensors` 返回 0 并写出 prepared 文件
   （探针见 `tools/nrprepare.c`）。
 
-## 阶段 2 ✅ 已完成（2026-10-24，见 `LOG.md` 第十一轮）
+## 阶段 2 ✅ 已完成（2026-10-24）
 
 实际改动（`nr_frame.c` 累计 +216/−78）：`derive_structure()` 从权重自己的块名读整张图 ——
 下采样边（`layer0.weight0` 无 `sin`）、上采样边（有 `sin`）、split transition（`layer4.weight`）、
@@ -76,7 +76,7 @@ bridge（`layer0.conv_weight`）、post（末块），并做四组一致性校�
   与块号无关，预计可直接复用。
 - 验收：`make test` 里 HT 的 570 项全部仍通过（回归），SMALL 不崩溃、输出尺寸正确。
 
-## 阶段 3：数值对齐 —— 完成（2026-10-24，见 `LOG.md` 第十二、十三轮）
+## 阶段 3：数值对齐 —— 完成（2026-10-24）
 
 **最终结论**：块内一致（多个块逐位相同）、连接规则用 `tools/nr_oracle.py`（C 规则的 Python oracle）
 定量确认；同场同规则下 **HT 51.29 dB / SMALL 45.96 dB**，门禁已切到这一版。
@@ -101,7 +101,7 @@ SMALL 的残差（head mean 0.080）与 HT（0.074）相当，是 fp16 vs fp32 �
   - window bias 的 fragment swizzle 只作用于 1-head 与 16-head 块（SMALL 里是块 0–8 与 split 块）；
   - 窗口原点相位由阶段位置决定，`nr_topology` 已给出。
 
-## 阶段 4 ✅ 完成（2026-10-24，见 `LOG.md` 第十四轮）
+## 阶段 4 ✅ 完成（2026-10-24）
 
 实际上线：`nr_frame_blocks()` API；钩子 `NR_MODEL=small` → `NR_WEIGHTS_SMALL`；托盘 ini 的
 `model=`/`weights_small=` 与菜单勾选项；钩子每 60 帧打 `nr_ms=`；`tools/smoke_model.ps1` 一条命令测。

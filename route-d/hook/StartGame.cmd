@@ -15,8 +15,18 @@ set "SCALE=%~2"
 if "%SCALE%"=="" set "SCALE=0.8"
 set "EVERY=%~3"
 if "%EVERY%"=="" set "EVERY=1"
-set "GAME=D:\Cgame\Succubus Nightmare\SN\Binaries\Win64\SN-Win64-Shipping.exe"
-set "NR_WEIGHTS=F:\DS_WorkS\dlss-nr\dlss-nr-windows-0.0.1.2\work\mlxw\dlssnr-logical.safetensors"
+rem The game and the weights come from the environment: neither belongs in a launcher, and the
+rem absolute paths of the machine that wrote this file are not portable anyway.
+if not defined GAME_EXE (
+    echo [!] Set GAME_EXE to the game executable, for example
+    echo     set "GAME_EXE=C:\Games\SomeGame\Binaries\Win64\SomeGame-Win64-Shipping.exe"
+    exit /b 1
+)
+if not defined NR_WEIGHTS (
+    echo [!] Set NR_WEIGHTS to the safetensors you extracted from your own nvngx_dlssnr.dll.
+    exit /b 1
+)
+set "GAME=%GAME_EXE%"
 set "NR_WEIGHTS_SMALL=%ROOT%..\small\small-logical.safetensors"
 set "NR_MODEL=%MODEL%"
 set "NR_SCALE=%SCALE%"

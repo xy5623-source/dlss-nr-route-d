@@ -10,6 +10,7 @@
 #include <dxgi1_6.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
 
@@ -258,7 +259,8 @@ int main(void) {
 
     /* the target: libxmx's own device importing the same handle */
     int xmx_imported = 0;
-    HMODULE xmx = LoadLibraryA("F:\\DS_WorkS\\dlss-nr\\route-d\\build-vk\\libxmx.dll");
+    const char *xmx_dll = getenv("XMX_DLL");
+    HMODULE xmx = LoadLibraryA(xmx_dll && xmx_dll[0] ? xmx_dll : "libxmx.dll");
     if (xmx && buf_handle) {
         typedef int (*fn_open)(void);
         typedef int (*fn_import)(void *, unsigned long long);

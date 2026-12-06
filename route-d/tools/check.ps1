@@ -6,11 +6,17 @@ param([switch]$UpdateBaseline, [switch]$SkipBuild, [switch]$SkipSmall, [switch]$
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
-$py = 'C:\Users\VOS-User\AppData\Local\Programs\Python\Python315\python.exe'
-$cm = 'C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-$env:VULKAN_SDK = 'C:\VulkanSDK\1.4.363.0'
-$weights = 'F:\DS_WorkS\dlss-nr\dlss-nr-windows-0.0.1.2\work\mlxw\dlssnr-logical.safetensors'
-$small = Join-Path $root 'small\small-logical.safetensors'
+# Tools and weights come from the environment: this gate has to run on a machine that is not the
+# one it was written on. PARITY_PYTHON / CMAKE_EXE override the PATH lookup; NR_WEIGHTS is the
+# HT network and is required; NR_WEIGHTS_SMALL is optional and defaults to <tree>\small\...
+$py = if ($env:PARITY_PYTHON) { $env:PARITY_PYTHON } else { (Get-Command python -ErrorAction SilentlyContinue).Source }
+if (-not $py) { Write-Host 'python not found: put it on PATH or set PARITY_PYTHON'; exit 2 }
+$cm = if ($env:CMAKE_EXE) { $env:CMAKE_EXE } else { (Get-Command cmake -ErrorAction SilentlyContinue).Source }
+if (-not $cm) { Write-Host 'cmake not found: put it on PATH or set CMAKE_EXE'; exit 2 }
+if (-not $env:VULKAN_SDK -and (Test-Path 'C:\VulkanSDK\1.4.363.0\Include')) { $env:VULKAN_SDK = 'C:\VulkanSDK\1.4.363.0' }
+$weights = $env:NR_WEIGHTS
+if (-not $weights) { Write-Host 'NR_WEIGHTS is not set: point it at the HT safetensors you extracted'; exit 2 }
+$small = if ($env:NR_WEIGHTS_SMALL) { $env:NR_WEIGHTS_SMALL } else { Join-Path $root 'small\small-logical.safetensors' }
 $fail = 0
 
 # the environment this script sets is its own: put it back when it exits

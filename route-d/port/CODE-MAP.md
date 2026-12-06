@@ -49,7 +49,7 @@
 > 2026-10-24 漂移检查实测：`nrprepare.exe` 读 `small-logical.safetensors` 的第一处失败就是
 > 1162–1165 的 `block70`（SMALL 的 post 块是 `block30`，张量名一致，13 对 13）。所以阶段 1 从这三处开始。
 >
-> **阶段 1–2 已完成**（`LOG.md` 第十轮/第十一轮）：上表所有"改成"列现在都由 `derive_structure()`
+> **阶段 1–2 已完成**（阶段 1–2，见 `PORT-PLAN.md`）：上表所有"改成"列现在都由 `derive_structure()`
 > 从权重块名推出（下采样/上采样边、split transition、bridge、post），HT 与 SMALL 走同一套代码。
 > `ENCODER[4]`/`DECODER[4]` 与 `window_origin` 已删除。
 

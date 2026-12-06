@@ -254,6 +254,17 @@ static double now_ms(void) {
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
 }
 
+/* Debug dumps go to %TEMP%: a frame capture should not land in whatever directory this was
+ * built in, and it should not depend on a path only the machine that wrote this file has. */
+static void dump_bmp(const char *path, const unsigned char *bgra, UINT w, UINT h);
+static void dump_temp(const char *name, const unsigned char *bgra, UINT w, UINT h) {
+    char dir[MAX_PATH], path[MAX_PATH * 2];
+    DWORD n = GetTempPathA(MAX_PATH, dir);
+    if (!n || n >= MAX_PATH) return;
+    _snprintf_s(path, sizeof path, _TRUNCATE, "%s%s", dir, name);
+    dump_bmp(path, bgra, w, h);
+}
+
 static void dump_bmp(const char *path, const unsigned char *bgra, UINT w, UINT h) {
     FILE *f = fopen(path, "wb"); if (!f) return;
     int stride = w * 4, size = stride * h;
@@ -932,7 +943,7 @@ static HRESULT STDMETHODCALLTYPE run_nr(IDXGISwapChain *self) {
     if (run) {
         memcpy(g_output, g_input, npix * 4);
         int dump = (g_frames == 900);
-        if (dump) dump_bmp("F:\\DS_WorkS\\dlss-nr\\route-d\\hook\\game_in.bmp", g_input, w, h);
+        if (dump) dump_temp("nr-game_in.bmp", g_input, w, h);
         double t0 = now_ms();
         if (g_trace_frames < 3) logf_("stage %d: nr call %dx%d scale=%.2f", g_trace_frames, w, h,
                                       g_settings.render_scale);
@@ -942,7 +953,7 @@ static HRESULT STDMETHODCALLTYPE run_nr(IDXGISwapChain *self) {
         if (g_trace_frames < 3) logf_("stage %d: nr done rc=%d in %.1f ms", g_trace_frames, rc,
                                       now_ms() - t0);
         g_nr_runs++;
-        if (dump) dump_bmp("F:\\DS_WorkS\\dlss-nr\\route-d\\hook\\game_out.bmp", g_output, w, h);
+        if (dump) dump_temp("nr-game_out.bmp", g_output, w, h);
         if (rc != 0 && (g_frames < 3)) logf_("nr run rc=%d: %s", rc, nr_frame_error());
         if (g_residual) {
             for (size_t i = 0; i < npix; i++)

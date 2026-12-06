@@ -25,6 +25,9 @@ weights/
 *.trace
 *.jsonl
 
+# Local config: the example is committed, the filled-in copy is not
+nrtray.ini
+
 # Separate checkouts inside this tree
 upstream/
 mlx-dlss/

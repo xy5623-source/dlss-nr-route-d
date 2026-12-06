@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 $rtss = 'C:\Program Files (x86)\RivaTuner Statistics Server'
 $globalCfg = Join-Path $rtss 'Profiles\Global'
 $profCfg = Join-Path $rtss ('Profiles\' + $Exe + '.cfg')
-$backupDir = 'F:\DS_WorkS\dlss-nr\logs\rtss-backup'
+$backupDir = Join-Path $env:TEMP 'rtss-backup'
 
 function Show([string]$p) {
     if (-not (Test-Path $p)) { Write-Host ('  missing: ' + $p); return }

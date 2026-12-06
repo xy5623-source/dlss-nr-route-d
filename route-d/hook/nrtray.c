@@ -6,6 +6,7 @@
 #include <commdlg.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdarg.h>
 
 #define WM_TRAY (WM_APP + 1)
@@ -257,8 +258,9 @@ int main(int argc, char **argv) {
     cfg_path(g_nrhook, sizeof(g_nrhook), "nrhook.exe");
     load_cfg();
     if (!g_weights[0]) {
-        strncpy_s(g_weights, sizeof(g_weights),
-                  "F:\\DS_WorkS\\dlss-nr\\dlss-nr-windows-0.0.1.2\\work\\mlxw\\dlssnr-logical.safetensors", _TRUNCATE);
+        const char *env_w = getenv("NR_WEIGHTS");
+        if (env_w && env_w[0]) strncpy_s(g_weights, sizeof(g_weights), env_w, _TRUNCATE);
+        else trayf("no weights yet: set weights= in nrtray.ini, or NR_WEIGHTS in the environment");
     }
     if (!g_log[0]) cfg_path(g_log, sizeof(g_log), "nrtray.log");
     cfg_path(g_tray_log, sizeof(g_tray_log), "nrtray-tray.log");

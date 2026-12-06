@@ -40,7 +40,7 @@ a plain `memcpy` of the same buffer at 1080p. That is where the next work is.
 
 * **Works**: DeathlyStillness (UE5, launched with `-dx12`) at 1080p, menus and play.
 * **Does not work**: Cyberpunk 2077 — the readback path dies with `0x80000003`
-  (`STATUS_BREAKPOINT`); see `LOG.md`.
+  (`STATUS_BREAKPOINT`); that one is not investigated.
 * **Gate**: `tools/check.ps1` runs parity against the PyTorch reference
   (51.29 dB), two hook smoke runs, a resize smoke, a live network switch, and two
   bit-identity dumps (`3c9ae5a9b587fa97` HT, `c975febcdbfd3eb9` SMALL).
@@ -49,10 +49,12 @@ a plain `memcpy` of the same buffer at 1080p. That is where the next work is.
 
 | path | what |
 | --- | --- |
-| `hook/` | the hook itself (`hook.c`), the injector, `d3dtest` (a stand-in D3D12 app for the gate), launchers |
-| `tools/` | harnesses: `nrlive` (a frame from a BMP), `nr_band` (host passes against `memcpy`), `gpu_bridge` (the six primitives over `libxmx`/`libd3dmx`), `geom_probe`, `overlay_sim`, `check.ps1` |
+| `hook/` | the hook itself (`hook.c`), the injector, `d3dtest` (a stand-in D3D12 app for the gate), launchers, and `nrtray.ini.example` (copy it to `nrtray.ini`) |
+| `tools/` | harnesses: `nrlive` (a frame from a BMP), `nr_band` (host passes against `memcpy`), `gpu_bridge` (the six primitives over `libxmx`/`libd3dmx`), `geom_probe`, `overlay_sim`, `check.ps1`, and `env.bat` (the MSVC environment the build scripts share) |
 | `port/` | how the graph was ported to C: plan, code map, composition notes, the two upstream patches it was built on |
 | `patches/` | `0001-route-d-delta.patch` — everything this tree changes in the vendored upstream checkout (5 files, +438/−19 with line endings normalised) |
+
+The numbered `(LOG n)` references in comments are entries in the author's development log, which is not published here. `port/` carries the port notes that are.
 
 ## Building
 
@@ -75,11 +77,13 @@ tools\build_nrlive.bat
 tools\check.ps1
 ```
 
+The build scripts locate the MSVC toolchain themselves (`tools\env.bat`: `VCVARS64` if it is set, else vswhere), and the link step needs `VULKAN_SDK`. The gate takes the weights from `NR_WEIGHTS`, so nothing here hard-codes a path from the machine it was written on.
+
 Weights are not distributed here. `NR_WEIGHTS` (network A) and
 `NR_WEIGHTS_SMALL` (network B) take the safetensors you extracted from your own
 `nvngx_dlssnr.dll`; see the upstream project for how that extraction works. The
 safetensors this tree was developed against were extracted with MLX-DLSS's
-`mlxdlss-weights` (see `NOTICE`).
+`mlxdlss-weights` (see `NOTICE`). `tools\check.ps1` reads `NR_WEIGHTS` from the environment for the same reason.
 
 ## Licence and attribution
 
