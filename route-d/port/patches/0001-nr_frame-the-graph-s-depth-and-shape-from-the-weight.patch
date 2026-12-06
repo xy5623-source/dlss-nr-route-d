@@ -1,0 +1,720 @@
+From 528550844acdc28cbd97690c144e6313208dc261 Mon Sep 17 00:00:00 2001
+From: route-d port <port@localhost>
+Date: Sat, 24 Oct 2026 19:58:08 +0800
+Subject: [PATCH 1/2] nr_frame: the graph's depth and shape from the weights
+ (31-block SMALL)
+
+The recovered network's depth was a constant: `for (index < 71)`, `blocks[71]`,
+`edges[71]`, the ENCODER/DECODER stage tables, the split/global ranges 23-30 /
+31-38 / 40-47, the window-origin table and the post block 70. 310.9.16 ships a
+second network of the same family (31 blocks, depths 2,2,2,2,2) and the same
+kernel shapes; only the depth differs, so this reads the graph out of the file
+instead (port/LOG stages 1-2):
+
+- `weights_block_count()`: the depth the file states, from `block<N>.` names.
+- `derive_structure()`: the encoder stages end at a downsample (`layer0.weight0`
+  without `sin`), the decoder stages begin at an upsample (with `sin`), the split
+  transition is the block with `layer4.weight`, the bridge the one with
+  `layer0.conv_weight`, the post block the last. Cross-checked for split depth,
+  mirrored stage depths and a non-empty global stage; a file that does not fit is
+  refused with the reason.
+- the window-origin phases are filled per block from those indices (the factory's
+  `i & 3` / `(depth + j) & 3`, phase 1 for the post block) instead of a table of
+  block-number ranges.
+- `nr_frame_prepare` derives its fused expansions, unswizzled biases and the
+  post block's head/merge from `count`, and prints the depth it prepared.
+- `nr_frame_blocks()` reports the depth, for a host that must name the network.
+
+HT (71 blocks) is bit-identical: same recorded graph, same frame bytes. SMALL
+(31 blocks) opens, records and renders; 720p 22 ms against HT's 41. Verified with
+the reference model block for block (route-d/LOG rounds 12-13), with the frame
+hash and with the parity oracle. This also carries two debug switches used for
+that alignment, both off by default: `NR_TRACE_BLOCKS`/`NR_TRACE_DIR` (per-block
+outputs to files) and `NR_MLX_RULES`/`NR_SKIP_BEFORE` (MLX-DLSS's connection
+rules instead of the vendor's, for measuring the difference).
+---
+ src/ref/nr_frame.c | 404 ++++++++++++++++++++++++++++++++++++---------
+ src/ref/nr_frame.h |   3 +
+ 2 files changed, 325 insertions(+), 82 deletions(-)
+
+diff --git a/src/ref/nr_frame.c b/src/ref/nr_frame.c
+index 6607eb4..8dbcc95 100644
+--- a/src/ref/nr_frame.c
++++ b/src/ref/nr_frame.c
+@@ -690,6 +690,20 @@ fail:
+     return -1;
+ }
+ 
++/* How many blocks the file itself states: one past the largest `block<N>.` prefix in it.
++ * The 71-block network says 71, the 31-block one says 31, so the loaders and `--prepare`
++ * take their length from the weights rather than from a constant. 0 if the file names no
++ * block at all, which is not a DLSS-NR logical file. */
++static int weights_block_count(const struct weights *w)
++{
++    int last = -1;
++    for (size_t i = 0; i < w->n; i++) {
++        int index = -1;
++        if (sscanf(w->t[i].name, "block%d.", &index) == 1 && index > last) last = index;
++    }
++    return last + 1;
++}
++
+ /* A tensor's values as float32: an F32 tensor's own, an F16 tensor's widened once and
+  * kept (the small ones the float passes read: biases, scales, cosines, sines, the head).
+  * NULL out of memory. */
+@@ -813,24 +827,17 @@ static int fragment_index(int entry)
+ #undef BIT
+ }
+ 
+-/* `nr_model.recovered_window_origin`: the vendor window origin (y, x) of a block. */
+-static void window_origin(int block, int *oy, int *ox)
+-{
+-    int phase;
+-    if (block == 0) phase = 0;
+-    else if (block <= 4) phase = block - 1;
+-    else if (block <= 8) phase = block - 5;
+-    else if (block <= 14) phase = block - 9;
+-    else if (block <= 22) phase = block - 15;
+-    else if (block <= 30) phase = block - 23;
+-    else if (block >= 40 && block <= 55) phase = block - (block < 48 ? 40 : 48);
+-    else if (block >= 56 && block <= 61) phase = block - 54;
+-    else if (block >= 62 && block <= 69) phase = block - (block < 66 ? 62 : 66);
+-    else if (block == 70) phase = 1;
+-    else { *oy = *ox = 0; return; }
++/* `nr_model.recovered_window_origin`, kept as the phase table it is: the vendor's shift of a
++ * window depends only on a block's position in its stage — the factory's `i & 3` for the
++ * `i`-th encoder block and `(depth + j) & 3` for the `j`-th decoder block of a `depth`-deep
++ * stage, phase 1 for the post block, and none for the global ones. `derive_structure` fills
++ * the per-block phase out of the weights, so a network of another depth needs no second table. */
++static void window_phase_origin(int phase, int *oy, int *ox)
++{
+     static const int ys[4] = { 0, -4, 0, -4 }, xs[4] = { 0, -4, -4, 0 };
+-    *oy = ys[phase % 4];
+-    *ox = xs[phase % 4];
++    if (phase < 0) { *oy = *ox = 0; return; }
++    *oy = ys[phase & 3];
++    *ox = xs[phase & 3];
+ }
+ 
+ enum family { WINDOW, SPLIT, GLOBAL };
+@@ -887,10 +894,10 @@ static int upload_bias(const struct tensor *bias, int heads)
+     return id;
+ }
+ 
+-static int load_window_block(struct block_w *b, const struct weights *w, int index, int heads)
++static int load_window_block(struct block_w *b, const struct weights *w, int index, int heads, int phase)
+ {
+     b->family = WINDOW; b->index = index; b->heads = heads;
+-    window_origin(index, &b->oy, &b->ox);
++    window_phase_origin(phase, &b->oy, &b->ox);
+     NEED(proj, w, "block%d.layer0.projection_weight", index);
+     b->channels = (int)proj->shape[0];
+     NEED(qkv, w, "block%d.layer0.qkv_weight", index);
+@@ -955,10 +962,10 @@ static int load_window_block(struct block_w *b, const struct weights *w, int ind
+     return 0;
+ }
+ 
+-static int load_split_block(struct block_w *b, const struct weights *w, int index)
++static int load_split_block(struct block_w *b, const struct weights *w, int index, int phase)
+ {
+     b->family = SPLIT; b->index = index; b->heads = 16;
+-    window_origin(index, &b->oy, &b->ox);
++    window_phase_origin(phase, &b->oy, &b->ox);
+     NEED(proj, w, "block%d.layer3.projection_weight", index);
+     b->channels = (int)proj->shape[0];
+     b->groups = b->channels / 64;
+@@ -1107,13 +1114,22 @@ int nr_frame_prepare(const char *weights_path, const char *out_path)
+     int rc = -1;
+     FILE *out = NULL;
+     char *header = NULL;
++    /* the depth the file states, not the one this build was written for: the derived
++     * tensors below are the same work at 31 blocks as at 71 */
++    int blocks = weights_block_count(&w);
++    if (blocks < 1) {
++        snprintf(last_error, sizeof last_error, "%s: no block<N>. tensors; is this the logical file?",
++                 weights_path ? weights_path : "embedded weights");
++        weights_free(&w);
++        return -1;
++    }
+     for (size_t i = 0; i < w.n; i++) {
+         const struct tensor *t = &w.t[i];
+         if (prep_add(&list, &n, &cap, t->name, t->is16 ? "F16" : "F32", t->ndim, t->shape,
+                      t->is16 ? (const void *)t->half : (const void *)t->data, t->count * (t->is16 ? 2 : 4), NULL))
+             goto done;
+     }
+-    for (int index = 0; index < 71; index++) {
++    for (int index = 0; index < blocks; index++) {
+         char name[160];
+         /* the branched window blocks' expansion, permuted as `load_window_block` permutes it */
+         const struct tensor *expand = weightf(&w, "block%d.layer0.ffn_expand_weight", index);
+@@ -1158,20 +1174,25 @@ int nr_frame_prepare(const char *weights_path, const char *out_path)
+         }
+     }
+     {
+-        /* the head matrix and the merge's sine and cosine, as `nr_frame_open` builds them */
+-        const struct tensor *gain = weight(&w, "block70.layer0.out_gain");
+-        const struct tensor *oconv = weight(&w, "block70.layer0.out_conv_weight");
+-        const struct tensor *msin = weight(&w, "block70.layer0.inp_merge_sin");
+-        const struct tensor *mcos = weight(&w, "block70.layer0.inp_merge_cos");
++        /* the head matrix and the merge's sine and cosine, as `nr_frame_open` builds them.
++         * They live in the post block, the file's last one: block70 of the 71-block network,
++         * block30 of the 31-block one. */
++        const struct tensor *gain = weightf(&w, "block%d.layer0.out_gain", blocks - 1);
++        const struct tensor *oconv = weightf(&w, "block%d.layer0.out_conv_weight", blocks - 1);
++        const struct tensor *msin = weightf(&w, "block%d.layer0.inp_merge_sin", blocks - 1);
++        const struct tensor *mcos = weightf(&w, "block%d.layer0.inp_merge_cos", blocks - 1);
+         if (!gain || !oconv || !msin || !mcos || gain->count != 64 || oconv->count != 64) {
+-            snprintf(last_error, sizeof last_error, "%s: the edge weights are missing; is this the logical file?",
+-                     weights_path ? weights_path : "embedded weights");
++            snprintf(last_error, sizeof last_error,
++                     "%s: block%d (the post block) has no head/merge weights; is this the logical file?",
++                     weights_path ? weights_path : "embedded weights", blocks - 1);
+             goto done;
+         }
+         const float *gainv = tensor_f32(gain), *oconvv = tensor_f32(oconv);
+         const float *sinv = tensor_f32(msin), *cosv = tensor_f32(mcos);
+         if (!gainv || !oconvv || !sinv || !cosv) goto done;
+-        if (!weight(&w, "block70.layer0.head_matrix")) {
++        char name[160];
++        snprintf(name, sizeof name, "block%d.layer0.head_matrix", blocks - 1);
++        if (!weight(&w, name)) {
+             uint16_t *headm = calloc(32 * 16, sizeof *headm);
+             if (!headm) goto done;
+             for (int r = 0; r < 16; r++)
+@@ -1180,15 +1201,16 @@ int nr_frame_prepare(const char *weights_path, const char *out_path)
+                     headm[(16 + r) * 16 + c] = float_to_half(oconvv[r * 4 + c]);
+                 }
+             long hshape[2] = { 32, 16 };
+-            if (prep_add(&list, &n, &cap, "block70.layer0.head_matrix", "F16", 2, hshape, headm, 32 * 16 * 2, headm)) goto done;
++            if (prep_add(&list, &n, &cap, name, "F16", 2, hshape, headm, 32 * 16 * 2, headm)) goto done;
+         }
+-        if (!weight(&w, "block70.layer0.inp_merge_sincos")) {
++        snprintf(name, sizeof name, "block%d.layer0.inp_merge_sincos", blocks - 1);
++        if (!weight(&w, name)) {
+             float *sincos = malloc((msin->count + mcos->count) * sizeof *sincos);
+             if (!sincos) goto done;
+             memcpy(sincos, sinv, msin->count * sizeof *sincos);
+             memcpy(sincos + msin->count, cosv, mcos->count * sizeof *sincos);
+             long sshape[1] = { (long)(msin->count + mcos->count) };
+-            if (prep_add(&list, &n, &cap, "block70.layer0.inp_merge_sincos", "F32", 1, sshape, sincos,
++            if (prep_add(&list, &n, &cap, name, "F32", 1, sshape, sincos,
+                          (msin->count + mcos->count) * 4, sincos)) goto done;
+         }
+     }
+@@ -1239,6 +1261,9 @@ int nr_frame_prepare(const char *weights_path, const char *out_path)
+             if (list[i].nbytes && fwrite(list[i].bytes, 1, list[i].nbytes, out) != list[i].nbytes) goto write_failed;
+         if (fclose(out)) { out = NULL; goto write_failed; }
+         out = NULL;
++        /* the depth this file's derived tensors were made for, so a caller sees which
++         * network it just prepared */
++        fprintf(stderr, "nr_frame_prepare: %d blocks, %zu tensors\n", blocks, n);
+         rc = 0;
+         goto done;
+ write_failed:
+@@ -1283,12 +1308,39 @@ struct named { char name[24]; int id; size_t bytes; };
+ /* One buffer the plan asked a role for: its size, and whether the recording used it. */
+ struct request { int role; size_t bytes; int used; };
+ 
++/* One block table's capacity: the 71-block network's depth. A file that states more is
++ * refused in `nr_frame_open`; one that states fewer uses the front of it. */
++#define NR_MAX_BLOCKS 71
++
+ struct nr_frame {
+     struct weights w;
+     /* device weights, shared across extents */
+     int adapter, merge_sin, merge_cos, merge_sincos, head;
+-    struct edge_w bottleneck, decoder_input, edges[71];
+-    struct block_w blocks[71];
++    int count;                             /* blocks the weights state: 71 full, 31 small */
++    /* the graph's shape, read out of the weights by `derive_structure`: an encoder stage ends
++     * at a downsample, a decoder stage begins at an upsample, and the split stages, the
++     * bottleneck, the bridge and the post block sit between them. HT (71 blocks, depths
++     * 4,4,6,8,8) and SMALL (31 blocks, depths 2,2,2,2,2) differ only in these numbers. */
++    struct { int first, last, transition, heads; } enc[4];
++    struct { int transition, first, last, level, heads; } dec[4];
++    int split_enc_first, split_trans, split_dec_first, split_dec_last;
++    int global_first, global_last;
++    int bridge, post;
++    int phase[NR_MAX_BLOCKS];              /* window-origin phase of each block, -1 for none */
++    /* NR_TRACE_BLOCKS=<i,j,..> with NR_TRACE_DIR=<dir> (debug, stage 3): each named block's
++     * published output is copied into a buffer of its own during the frame and written out
++     * afterwards, so the C can be compared against the Python block for block. */
++    unsigned char trace_want[NR_MAX_BLOCKS];
++    int trace_dump, trace_id[NR_MAX_BLOCKS], trace_half[NR_MAX_BLOCKS];
++    /* Debug (stage 3 alignment): follow MLX-DLSS's rules where this graph follows the vendor's —
++     * the level skip from the block before the transition, the bottleneck pooled from the published
++     * split output, the decoder's 32-channel merge published. NR_MLX_RULES switches all three;
++     * NR_SKIP_BEFORE only the first. Off by default: the vendor's are the ones the captures show. */
++    int skip_before, mlx_rules;
++    size_t trace_bytes[NR_MAX_BLOCKS];
++    int trace_hw[NR_MAX_BLOCKS][3];
++    struct edge_w bottleneck, decoder_input, edges[NR_MAX_BLOCKS];
++    struct block_w blocks[NR_MAX_BLOCKS];
+     /* the graph for one extent */
+     int height, width;                     /* the network extent */
+     int levels[7][3];
+@@ -2480,13 +2532,101 @@ static int record_upsample_merge(struct nr_frame *f, const struct edge_w *e, con
+ /* the graph for one extent: ResidentFrame._run in replay mode                  */
+ /* ------------------------------------------------------------------------- */
+ 
++/* The graph's shape out of the weights' own block names. The family is written into the
++ * file: an encoder stage ends at the block whose `layer0.weight0` has no sine (the
++ * downsample's edge), a decoder stage begins at one that has it (the upsample's), the split
++ * transition is the block with `layer4.weight` (the bottleneck's projection), the bridge is
++ * the block with `layer0.conv_weight` (the decoder input's upsample), and the post block is
++ * the last one. Only the depths differ between networks, so the 71-block file and the
++ * 31-block one are read by the same code, and the HT indices the recorder used to spell out
++ * (1..4, 5..8, 9..14, 15..22, 23..30, 31..38, 39, 40..47, 48..55, 56..61, 62..65, 66..69,
++ * 70) are what this produces for that file. */
++static int derive_structure(struct nr_frame *f)
++{
++    int downs[4], ups[4], nd = 0, nu = 0;
++    int split_trans = -1, bridge = -1;
++    for (int index = 0; index < f->count; index++) {
++        char name[80];
++        snprintf(name, sizeof name, "block%d.layer0.weight0", index);
++        if (weight(&f->w, name)) {
++            snprintf(name, sizeof name, "block%d.layer0.sin", index);
++            if (weight(&f->w, name)) { if (nu < 4) ups[nu++] = index; }
++            else if (nd < 4) downs[nd++] = index;
++        }
++        snprintf(name, sizeof name, "block%d.layer4.weight", index);
++        if (weight(&f->w, name)) split_trans = index;
++        snprintf(name, sizeof name, "block%d.layer0.conv_weight", index);
++        if (weight(&f->w, name)) bridge = index;
++    }
++    if (nd != 4 || nu != 4 || split_trans < 0 || bridge < 0)
++        FAILF("the weights do not describe a network of this family: %d downsample blocks, %d upsample, "
++              "split transition %d, bridge %d", nd, nu, split_trans, bridge);
++    f->split_trans = split_trans;
++    f->bridge = bridge;
++    f->post = f->count - 1;
++    f->split_enc_first = downs[3] + 1;
++    f->split_dec_first = bridge + 1;
++    f->split_dec_last = ups[0] - 1;
++    f->global_first = split_trans + 1;
++    f->global_last = bridge - 1;
++    if (f->global_last < f->global_first)
++        FAILF("no global blocks between the split transition (%d) and the bridge (%d)", split_trans, bridge);
++    for (int s = 0; s < 4; s++) {
++        f->enc[s].first = s ? downs[s - 1] + 1 : 1;
++        f->enc[s].transition = downs[s];
++        f->enc[s].last = downs[s] - 1;
++        f->enc[s].heads = 1 << s;
++        if (f->enc[s].last < f->enc[s].first - 1)
++            FAILF("the %d-channel encoder stage runs backwards (%d..%d)",
++                  32 << s, f->enc[s].first, f->enc[s].last);
++    }
++    for (int k = 0; k < 4; k++) {
++        f->dec[k].transition = ups[k];
++        f->dec[k].first = ups[k] + 1;
++        f->dec[k].last = (k < 3 ? ups[k + 1] : f->post) - 1;
++        f->dec[k].level = 4 - k;
++        f->dec[k].heads = 8 >> k;
++        if (f->dec[k].last < f->dec[k].first - 1)
++            FAILF("the %d-channel decoder stage runs backwards (%d..%d)",
++                  256 >> k, f->dec[k].first, f->dec[k].last);
++    }
++    int split_depth = split_trans - f->split_enc_first + 1;
++    if (split_depth < 1) FAILF("the split stage runs backwards (%d..%d)", f->split_enc_first, split_trans);
++    if (f->split_dec_last - f->split_dec_first + 1 != split_depth)
++        FAILF("the split stage is %d blocks deep on the encoder side and %d on the decoder's",
++              split_depth, f->split_dec_last - f->split_dec_first + 1);
++    for (int k = 0; k < 4; k++) {
++        int encoder_depth = f->enc[3 - k].transition - f->enc[3 - k].first + 1;
++        int decoder_depth = f->dec[k].last - f->dec[k].transition + 1;
++        if (encoder_depth != decoder_depth)
++            FAILF("the %d-channel stages are %d blocks deep going in and %d coming out",
++                  256 >> k, encoder_depth, decoder_depth);
++    }
++    /* the window origin's phase, as the factory assigns it (topology.py's `blocks`) */
++    memset(f->phase, -1, sizeof f->phase);
++    f->phase[0] = 0;
++    for (int s = 0; s < 4; s++) {
++        int depth = f->enc[s].transition - f->enc[s].first + 1;
++        for (int i = 0; i < depth; i++) f->phase[f->enc[s].first + i] = i & 3;
++    }
++    for (int i = 0; i < split_depth; i++) f->phase[f->split_enc_first + i] = i & 3;
++    for (int j = 0; j < split_depth; j++) f->phase[f->split_dec_first + j] = (split_depth + j) & 3;
++    for (int k = 0; k < 4; k++) {
++        int depth = f->dec[k].last - f->dec[k].transition + 1;
++        for (int j = 0; j < depth; j++) f->phase[f->dec[k].transition + j] = (depth + j) & 3;
++    }
++    f->phase[f->post] = 1;
++    return 0;
++}
++
+ static const struct block_w *block(struct nr_frame *f, int index, int heads, enum family family)
+ {
+     struct block_w *b = &f->blocks[index];
+     if (b->loaded) return b;
+-    int r = family == SPLIT ? load_split_block(b, &f->w, index)
++    int phase = f->phase[index];
++    int r = family == SPLIT ? load_split_block(b, &f->w, index, phase)
+           : family == GLOBAL ? load_global_block(b, &f->w, index)
+-          : load_window_block(b, &f->w, index, heads);
++          : load_window_block(b, &f->w, index, heads, phase);
+     return r ? NULL : b;
+ }
+ 
+@@ -2514,10 +2654,55 @@ static void plan_levels(struct nr_frame *f, int H, int W)
+ #define NAMED(var, name, bytes) int var = named_buffer(f, name, bytes); if (var == -2) return -1
+ #define NAMEDF(var, fmt, i, bytes) int var = named_bufferf(f, fmt, i, bytes); if (var == -2) return -1
+ 
+-static const struct { int first, last, transition, heads; } ENCODER[4] = {
+-    { 1, 3, 4, 1 }, { 5, 7, 8, 2 }, { 9, 13, 14, 4 }, { 15, 21, 22, 8 } };
+-static const struct { int transition, first, last, level, heads; } DECODER[4] = {
+-    { 48, 49, 55, 4, 8 }, { 56, 57, 61, 3, 4 }, { 62, 63, 65, 2, 2 }, { 66, 67, 69, 1, 1 } };
++/* A traced block's published output, into a buffer of its own (NR_TRACE_BLOCKS). The
++ * planning pass reserves it, the recording pass copies into it, and run_graph writes it
++ * out — the same block index and extent the Python's _window produces, so the two can be
++ * subtracted. Debug only: nothing is allocated unless the switch is set. */
++static int trace_capture(struct nr_frame *f, int index, int source, int height, int width, int channels, int half)
++{
++    if (!f->trace_dump || index < 0 || index >= NR_MAX_BLOCKS || !f->trace_want[index]) return 0;
++    size_t bytes = (size_t)height * width * channels * (half ? 2 : 4);
++    if (bytes > f->trace_bytes[index]) f->trace_bytes[index] = bytes;
++    char name[24];
++    snprintf(name, sizeof name, "trace%d", index);
++    int id = named_buffer(f, name, f->trace_bytes[index]);
++    if (id < 0) return -1;
++    f->trace_id[index] = id;
++    f->trace_hw[index][0] = height; f->trace_hw[index][1] = width; f->trace_hw[index][2] = channels;
++    f->trace_half[index] = half;
++    if (f->planning) return 0;
++    if (source < 0) {
++        snprintf(last_error, sizeof last_error, "trace of block %d has no buffer", index);
++        return -1;
++    }
++    return X.rec_copy(source, id, bytes, 0, 0) ? -1 : 0;
++}
++
++/* The traced blocks out, one file a block: "NRTR", then height, width, channels and whether
++ * the values are halves, then the values. NR_TRACE_DIR names the directory. */
++static void trace_write(struct nr_frame *f)
++{
++    const char *dir = getenv("NR_TRACE_DIR");
++    if (!f->trace_dump || !dir) return;
++    unsigned char *block = NULL;
++    for (int index = 0; index < f->count; index++) {
++        size_t bytes = f->trace_bytes[index];
++        if (!f->trace_want[index] || !bytes || f->trace_id[index] < 0) continue;
++        if (!block && !(block = malloc(bytes))) return;
++        if (X.buf_download(f->trace_id[index], block, 0, bytes)) continue;
++        char path[512];
++        snprintf(path, sizeof path, "%s/block%02d.f32", dir, index);
++        FILE *out = fopen(path, "wb");
++        if (!out) continue;
++        int header[4] = { f->trace_hw[index][0], f->trace_hw[index][1], f->trace_hw[index][2],
++                          f->trace_half[index] };
++        fwrite("NRTR", 1, 4, out);
++        fwrite(header, sizeof(int), 4, out);
++        fwrite(block, 1, bytes, out);
++        fclose(out);
++    }
++    free(block);
++}
+ 
+ /* One pass over the graph. Planning, it sizes the arena; recording, it emits every
+  * dispatch. The same code both times is what makes the plan sufficient. */
+@@ -2589,12 +2774,21 @@ static int build(struct nr_frame *f)
+     int level = 1;
+     for (int e = 0; e < 4; e++) {
+         h = L[level][0]; w = L[level][1]; C = L[level][2];
+-        for (int index = ENCODER[e].first; index <= ENCODER[e].last; index++) {
+-            BLOCK(b, index, ENCODER[e].heads, WINDOW);
++        for (int index = f->enc[e].first; index <= f->enc[e].last; index++) {
++            BLOCK(b, index, f->enc[e].heads, WINDOW);
+             TRY(record_block(f, b, h, w, value, value, EPI_E4M3, 1, 1, -1, NULL));
++            TRY(trace_capture(f, index, value, h, w, (int)C, 1));
++        }
++        /* NR_SKIP_BEFORE (debug): the level's skip from the block before the transition, which
++         * is what MLX-DLSS's graph merges — the C's default is the vendor's transition output */
++        int skip_source = -1;
++        if (f->skip_before) {
++            NAMEDF(skip_buffer, "skip%d", level, (size_t)h * w * C * 2);
++            skip_source = skip_buffer;
++            if (!f->planning) TRY(X.rec_copy(value, skip_buffer, (size_t)h * w * C * 2, 0, 0) ? -1 : 0);
+         }
+-        BLOCK(tb, ENCODER[e].transition, ENCODER[e].heads, WINDOW);
+-        EDGE(down, ENCODER[e].transition, 0);
++        BLOCK(tb, f->enc[e].transition, f->enc[e].heads, WINDOW);
++        EDGE(down, f->enc[e].transition, 0);
+         int nh = L[level + 1][0], nw = L[level + 1][1], nC = L[level + 1][2];
+         NAMED(unpublished, "unpublished", (size_t)h * w * C * 4);
+         NAMEDF(nxt, "l%d", level + 1, (size_t)nh * nw * nC * 2);
+@@ -2606,9 +2800,10 @@ static int build(struct nr_frame *f)
+          * goes into the level's buffer, which nothing reads again once the transition block
+          * has: the decoder writes d1-d4, never l1-l4. */
+         TRY(e4m3_half(f, unpublished, value, (size_t)h * w * C));
+-        skips[level] = value;
+-        TRY(record_downsample(f, down, &t, unpublished, nxt, h, w, (unsigned)C,
+-                              ENCODER[e].transition == 22 ? 8 : 0, 0, 1));
++        TRY(trace_capture(f, f->enc[e].transition, value, h, w, (int)C, 1));
++        skips[level] = f->skip_before ? skip_source : value;
++        /* the last encoder transition feeds the split stage, whose extent is the padded one */
++        TRY(record_downsample(f, down, &t, unpublished, nxt, h, w, (unsigned)C, e == 3 ? 8 : 0, 0, 1));
+         value = nxt;
+         level++;
+     }
+@@ -2618,11 +2813,12 @@ static int build(struct nr_frame *f)
+     /* Block 30's output has two readers: the decoder's skip takes it published, the
+      * bottleneck's pool raw (notes/opendlss-reference.md). */
+     NAMED(raw30, "raw30", (size_t)h * w * C * 4);
+-    for (int index = 23; index <= 30; index++) {
++    for (int index = f->split_enc_first; index <= f->split_trans; index++) {
+         BLOCK(b, index, 16, SPLIT);
+-        int last = index == 30;
++        int last = index == f->split_trans;
+         TRY(record_block(f, b, h, w, value, last ? raw30 : value, last ? 0 : EPI_E4M3, 1, !last, -1, NULL));
+         if (last) TRY(e4m3_half(f, raw30, value, (size_t)h * w * C));
++        TRY(trace_capture(f, index, value, h, w, (int)C, 1));
+     }
+     /* l5 itself is the skip, as for the levels above: the decoder input merge below
+      * writes d5 rather than l5, which is what a copy would protect. */
+@@ -2634,7 +2830,7 @@ static int build(struct nr_frame *f)
+     int chain = f->opt.fuse_glue;
+     int deep;
+     if (chain) {
+-        BLOCK(b31, 31, 32, GLOBAL);
++        BLOCK(b31, f->global_first, 32, GLOBAL);
+         struct gscratch s31;
+         TRY(global_scratch(f, b31, tokens, &s31));
+         deep = s31.io16;
+@@ -2645,19 +2841,28 @@ static int build(struct nr_frame *f)
+     {
+         struct tscratch t;
+         TRY(transition_scratch(f, (size_t)pad8(h) * pad8(w) * C, &t));
+-        /* pooled raw and published before its GEMM, as the encoder's transitions are */
+-        TRY(record_downsample(f, &f->bottleneck, &t, raw30, deep, h, w, (unsigned)C, 8, 0, 1));
++        /* pooled raw and published before its GEMM, as the encoder's transitions are. With
++         * NR_MLX_RULES the published split output is pooled instead, which is MLX-DLSS's graph. */
++        if (f->mlx_rules)
++            TRY(record_downsample(f, &f->bottleneck, &t, value, deep, h, w, (unsigned)C, 8, 1, 1));
++        else
++            TRY(record_downsample(f, &f->bottleneck, &t, raw30, deep, h, w, (unsigned)C, 8, 0, 1));
+     }
+ 
+-    for (int index = 31; index <= 38; index++) {
++    for (int index = f->global_first; index <= f->global_last; index++) {
+         BLOCK(b, index, 32, GLOBAL);
+         struct gscratch s;
+         TRY(global_scratch(f, b, tokens, &s));
+-        if (chain) { TRY(record_global_block(f, b, &s, 1)); continue; }
++        if (chain) {
++            TRY(record_global_block(f, b, &s, 1));
++            TRY(trace_capture(f, index, deep, gh, gw, gC, 1));
++            continue;
++        }
+         TRY(from_half(f, deep, s.value, (size_t)tokens * gC));
+         TRY(record_global_block(f, b, &s, 0));
+         TRY(e4m3(f, s.out, s.out, (size_t)s.padded * gC));
+         TRY(to_half(f, s.out, deep, (size_t)tokens * gC));
++        TRY(trace_capture(f, index, deep, gh, gw, gC, 1));
+     }
+ 
+     /* the decoder input merge, then the split family again */
+@@ -2669,23 +2874,24 @@ static int build(struct nr_frame *f)
+         TRY(record_upsample_merge(f, &f->decoder_input, &t, deep, split_skip, value, gh, gw, h, w,
+                                   (unsigned)gC, (unsigned)C, 1, 1, 1, -1));
+     }
+-    for (int index = 40; index <= 47; index++) {
++    for (int index = f->split_dec_first; index <= f->split_dec_last; index++) {
+         BLOCK(b, index, 16, SPLIT);
+         TRY(record_block(f, b, h, w, value, value, EPI_E4M3, 1, 1, -1, NULL));
++        TRY(trace_capture(f, index, value, h, w, (int)C, 1));
+     }
+ 
+     for (int d = 0; d < 4; d++) {
+-        int sl = DECODER[d].level;
++        int sl = f->dec[d].level;
+         int sh = L[sl][0], sw = L[sl][1], sC = L[sl][2];
+-        EDGE(up, DECODER[d].transition, 1);
++        EDGE(up, f->dec[d].transition, 1);
+         NAMEDF(target, "d%d", sl, (size_t)sh * sw * sC * 2);
+-        BLOCK(tb, DECODER[d].transition, DECODER[d].heads, WINDOW);
++        BLOCK(tb, f->dec[d].transition, f->dec[d].heads, WINDOW);
+         /* The 32-channel block takes its merge raw — its feed-forward's GEMM reads the
+          * publication, its residual the raw value — where the branched ones take it published
+          * as both (notes/opendlss-reference.md). The raw merge goes into the level-1
+          * transition's buffer, its size and long dead by now. */
+         int raw_merge = -1;
+-        if (!tb->branched) {
++        if (!tb->branched && !f->mlx_rules) {
+             NAMED(unpublished, "unpublished", (size_t)sh * sw * sC * 4);
+             raw_merge = unpublished;
+         }
+@@ -2697,27 +2903,29 @@ static int build(struct nr_frame *f)
+         TRY(record_block(f, tb, sh, sw, raw_merge < 0 ? target : raw_merge, target, EPI_E4M3,
+                          raw_merge < 0, 1, raw_merge < 0 ? -1 : target, NULL));
+         value = target; h = sh; w = sw; C = sC;
+-        for (int index = DECODER[d].first; index <= DECODER[d].last; index++) {
+-            BLOCK(b, index, DECODER[d].heads, WINDOW);
++        TRY(trace_capture(f, f->dec[d].transition, value, h, w, (int)C, 1));
++        for (int index = f->dec[d].first; index <= f->dec[d].last; index++) {
++            BLOCK(b, index, f->dec[d].heads, WINDOW);
+             TRY(record_block(f, b, h, w, value, value, EPI_E4M3, 1, 1, -1, NULL));
++            TRY(trace_capture(f, index, value, h, w, (int)C, 1));
+         }
+     }
+ 
+     /* back to full resolution, merged with block 0's output, then the head */
+-    BLOCK(block70, 70, 1, WINDOW);
++    BLOCK(post_block, f->post, 1, WINDOW);
+     struct scratch scratch70;
+-    TRY(block_scratch(f, block70, H, W, &scratch70));
+-    /* The head reads block 70's output as half and nothing reads it as float32, so the
++    TRY(block_scratch(f, post_block, H, W, &scratch70));
++    /* The head reads the post block's output as half and nothing reads it as float32, so the
+      * block's closing residual stores half itself — and with the fused window block the
+-     * head comes out of block 70's own pass, so neither is ever stored. */
+-    int fused_head = f->opt.fuse_head && can_fuse_window_block(f, block70, &scratch70);
++     * head comes out of the post block's own pass, so neither is ever stored. */
++    int fused_head = f->opt.fuse_head && can_fuse_window_block(f, post_block, &scratch70);
+     int out16 = -1;
+     if (!fused_head) { NAMED(out16_buffer, "out16", pixels * 32 * 2); out16 = out16_buffer; }
+     int head_target;
+     if (f->opt.compact_head) { NAMED(head4, "head4", pixels * 4 * 4); head_target = head4; }
+     else { NAMED(head16, "head", pixels * 16 * 4); head_target = head16; }
+-    /* Block 70's input is read only by its feed-forward, which can make it itself. */
+-    int merge_here = f->opt.fuse_glue && can_merge_input(f, block70, &scratch70);
++    /* The post block's input is read only by its feed-forward, which can make it itself. */
++    int merge_here = f->opt.fuse_glue && can_merge_input(f, post_block, &scratch70);
+     struct made_merge merge_from = { value, full_skip, f->merge_sincos, w };
+     int merged = -1;
+     if (!merge_here) { NAMED(merged_buffer, "merged", pixels * 32 * 4); merged = merged_buffer; }
+@@ -2732,7 +2940,7 @@ static int build(struct nr_frame *f)
+         TRY(residual(f, merged, full_skip, f->merge_cos, merged, pixels * 32, 32, 0, 0, 0, 1, 0, 0, 0, 0, 0));
+     }
+     int head_with[3] = { f->head, head_target, f->opt.compact_head ? 4 : 16 };
+-    TRY(record_block_made(f, block70, H, W, merged, out16, 0, 0, 1,
++    TRY(record_block_made(f, post_block, H, W, merged, out16, 0, 0, 1,
+                           f->opt.fuse_glue && !merge_here ? scratch70.value16 : -1, &scratch70,
+                           merge_here ? &merge_from : NULL, NULL, NULL, fused_head ? head_with : NULL));
+     if (fused_head) {
+@@ -3064,6 +3272,7 @@ static const float *run_graph(struct nr_frame *f, const float *features)
+         return NULL;
+     }
+     double t2 = now();
++    trace_write(f);
+     f->head_stride = compact ? 4 : 16;
+     const float *out = host_read(head, f->head_host, pixels * (size_t)f->head_stride * 4);
+     f->split[0] = t1 - t0; f->split[1] = t2 - t1; f->split[2] = now() - t2;
+@@ -3394,6 +3603,19 @@ nr_frame *nr_frame_open(const char *weights_path)
+     f->head_stride = 16;
+     f->bottleneck.weight0 = f->bottleneck.sine = -1;
+     f->decoder_input.weight0 = f->decoder_input.sine = -1;
++    for (int i = 0; i < NR_MAX_BLOCKS; i++) f->trace_id[i] = -1;
++    {
++        const char *dir = getenv("NR_TRACE_DIR"), *want = getenv("NR_TRACE_BLOCKS");
++        f->trace_dump = dir && want && *dir && *want;
++        while (f->trace_dump && *want) {
++            char *end = NULL;
++            long index = strtol(want, &end, 10);
++            if (end == want) break;
++            if (index >= 0 && index < NR_MAX_BLOCKS) f->trace_want[index] = 1;
++            want = end;
++            while (*want == ',' || *want == ' ') want++;
++        }
++    }
+     /* `xmxres.Runtime.__init__`, switch for switch and default for default */
+     f->opt.fuse_qk = env_switch("NR_FUSE_QK", 1);
+     f->opt.batch_ffn = env_switch("NR_BATCH_FFN", 1);
+@@ -3437,19 +3659,33 @@ nr_frame *nr_frame_open(const char *weights_path)
+     f->opt.fuse_window_block = env_switch("NR_FUSE_WINDOW_BLOCK", 1);
+     f->opt.fuse_head = env_switch("NR_FUSE_HEAD", 1);
+     f->opt.fuse_global_attention = env_switch("NR_FUSE_GLOBAL_ATTENTION", 1);
++    f->mlx_rules = env_switch("NR_MLX_RULES", 0);
++    f->skip_before = env_switch("NR_SKIP_BEFORE", f->mlx_rules);
+     if (weights_load(&f->w, weights_path)) { free(f); return NULL; }
+-    /* the six named weights `DeviceWeights` uploads before any block */
++    /* the depth the file states, as `nr_frame_prepare` takes it: the post block and every
++     * per-block table below are indexed by it, not by the 71-block graph's constant */
++    f->count = weights_block_count(&f->w);
++    if (f->count < 1 || f->count > NR_MAX_BLOCKS) {
++        int stated = f->count;
++        nr_frame_close(f);
++        FAILP("%s: %d blocks; this build holds 1 to %d", weights_path ? weights_path : "embedded weights",
++              stated, NR_MAX_BLOCKS);
++    }
++    /* the graph's shape, then the six named weights `DeviceWeights` uploads before any block */
++    if (derive_structure(f)) { nr_frame_close(f); return NULL; }
+     const struct tensor *adapter = weight(&f->w, "block0.layer0.input_adapter_weight");
+-    const struct tensor *bottleneck = weight(&f->w, "block30.layer4.weight");
+-    const struct tensor *conv = weight(&f->w, "block39.layer0.conv_weight");
+-    const struct tensor *upsine = weight(&f->w, "block39.layer0.inp_upsample_sin");
+-    const struct tensor *msin = weight(&f->w, "block70.layer0.inp_merge_sin");
+-    const struct tensor *mcos = weight(&f->w, "block70.layer0.inp_merge_cos");
+-    const struct tensor *gain = weight(&f->w, "block70.layer0.out_gain");
+-    const struct tensor *oconv = weight(&f->w, "block70.layer0.out_conv_weight");
++    const struct tensor *bottleneck = weightf(&f->w, "block%d.layer4.weight", f->split_trans);
++    const struct tensor *conv = weightf(&f->w, "block%d.layer0.conv_weight", f->bridge);
++    const struct tensor *upsine = weightf(&f->w, "block%d.layer0.inp_upsample_sin", f->bridge);
++    const struct tensor *msin = weightf(&f->w, "block%d.layer0.inp_merge_sin", f->post);
++    const struct tensor *mcos = weightf(&f->w, "block%d.layer0.inp_merge_cos", f->post);
++    const struct tensor *gain = weightf(&f->w, "block%d.layer0.out_gain", f->post);
++    const struct tensor *oconv = weightf(&f->w, "block%d.layer0.out_conv_weight", f->post);
+     if (!adapter || !bottleneck || !conv || !upsine || !msin || !mcos || !gain || !oconv) {
++        int post = f->post;
+         nr_frame_close(f);
+-        FAILP("%s: the edge weights are missing; is this the logical file?", weights_path ? weights_path : "embedded weights");
++        FAILP("%s: the weights of the post block (block%d) or the graph's edges are missing; is this the logical file?",
++              weights_path ? weights_path : "embedded weights", post);
+     }
+     if ((f->adapter = buffer_half(adapter)) < 0) goto fail;
+     if ((f->bottleneck.weight0 = buffer_half(bottleneck)) < 0) goto fail;
+@@ -3462,7 +3698,7 @@ nr_frame *nr_frame_open(const char *weights_path)
+     {
+         /* both, one after the other, for the pass that applies them together: a prepared
+          * file carries them so, else they are joined here */
+-        const struct tensor *ready = weight(&f->w, "block70.layer0.inp_merge_sincos");
++        const struct tensor *ready = weightf(&f->w, "block%d.layer0.inp_merge_sincos", f->post);
+         if (ready && ready->count == msin->count + mcos->count) {
+             f->merge_sincos = buffer_float(ready);
+         } else {
+@@ -3486,7 +3722,7 @@ nr_frame *nr_frame_open(const char *weights_path)
+ #endif
+ 
+     {
+-        const struct tensor *ready = weight(&f->w, "block70.layer0.head_matrix");
++        const struct tensor *ready = weightf(&f->w, "block%d.layer0.head_matrix", f->post);
+         if (ready && ready->count == 32 * 16) {
+             f->head = buffer_half(ready);
+         } else {
+@@ -3515,7 +3751,10 @@ void nr_frame_close(nr_frame *f)
+     int *ids[] = { &f->adapter, &f->merge_sin, &f->merge_cos, &f->head,
+                    &f->bottleneck.weight0, &f->decoder_input.weight0, &f->decoder_input.sine };
+     for (size_t i = 0; i < sizeof ids / sizeof *ids; i++) if (*ids[i] >= 0) X.buf_destroy(*ids[i]);
+-    for (int i = 0; i < 71; i++) {
++    /* a count the tables could not hold (a file stating more blocks than this build's capacity)
++     * is refused in `nr_frame_open`; the clamp keeps this loop inside the tables either way */
++    int blocks = f->count < NR_MAX_BLOCKS ? f->count : NR_MAX_BLOCKS;
++    for (int i = 0; i < blocks; i++) {
+         struct block_w *b = &f->blocks[i];
+         if (b->loaded) {
+             int *bid[] = { &b->qkv, &b->out, &b->bias, &b->scale, &b->attn_cos, &b->ffn_cos, &b->expand,
+@@ -3547,6 +3786,7 @@ int nr_frame_input_view(const nr_frame *f) { return f ? f->opt.input_view : -1;
+ int nr_frame_prepared(const nr_frame *f) { return f ? f->w.prepared : -1; }
+ size_t nr_frame_weights_aliased(const nr_frame *f) { return f ? f->w.aliased : 0; }
+ size_t nr_frame_weights_count(const nr_frame *f) { return f ? f->w.n : 0; }
++int nr_frame_blocks(const nr_frame *f) { return f ? f->count : 0; }
+ 
+ int nr_frame_features_masked(nr_frame *f, const float *colour, int height, int width, const float *history,
+                              const float *control_mask, const nr_frame_params *params, float *features)
+diff --git a/src/ref/nr_frame.h b/src/ref/nr_frame.h
+index 5f6c5a2..01be5ab 100644
+--- a/src/ref/nr_frame.h
++++ b/src/ref/nr_frame.h
+@@ -104,6 +104,9 @@ int nr_frame_prepare(const char *weights_path, const char *out_path);
+ int nr_frame_prepared(const nr_frame *frame);
+ size_t nr_frame_weights_aliased(const nr_frame *frame);
+ size_t nr_frame_weights_count(const nr_frame *frame);
++/* The blocks the weights state: 71 for the full network, 31 for the small one. The graph's
++ * depth comes from the file, so this is the one number a host needs to tell them apart. */
++int nr_frame_blocks(const nr_frame *frame);
+ void nr_frame_close(nr_frame *frame);
+ 
+ /* Share a host's Vulkan instance and device instead of letting libxmx create its own.
+-- 
+2.56.0.windows.1
+

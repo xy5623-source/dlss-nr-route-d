@@ -1,0 +1,91 @@
+From bffeede1154053456e0c1b88b59e13ac01239b7f Mon Sep 17 00:00:00 2001
+From: route-d port <port@localhost>
+Date: Sat, 24 Oct 2026 20:00:36 +0800
+Subject: [PATCH 2/2] nr_frame: the temporal blend cap from the weights, not a
+ constant
+
+The vendor packages the network's temporal blend cap as a weight of the post block,
+and the two networks package different ones: HT 0.73974609375, SMALL 0.76708984375.
+The C library never read it: `nr_frame_defaults` wrote the HT value into
+`nr_frame_params.blend_scale` and every host that left the field alone got HT's cap
+for SMALL too (3.7% low, so the history blend was under-weighted).
+
+- `nr_frame_open` reads `block<post>.layer0.blend_scale` (0 when the file has none).
+- `nr_frame_blend_scale(frame, &out)`: 0 and the value when the file has one, -1 when
+  it does not, so an older file keeps the default.
+- the hook and `tools/nrlive` set `params.blend_scale` from it after the open, as the
+  Python does with `model.blend_scale`; the hook logs `blend=` in its open line.
+
+Found by a static scan, not by a test: every tensor suffix the weights carry is now
+named by this file except `block.layer3.attention_scalar`, which the reference model
+does not read either (tools/unused_weights.py keeps the scan).
+
+HT is unchanged (its weight equals the old default): frame hash 3C9AE5A9..., parity
+51.29 dB, hook smoke 900 frames. SMALL's own frame hash is unchanged as well (the
+still path does not use the cap); its live path now runs with 0.76708984375.
+---
+ src/ref/nr_frame.c | 15 +++++++++++++++
+ src/ref/nr_frame.h |  7 +++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/src/ref/nr_frame.c b/src/ref/nr_frame.c
+index 8dbcc95..6be5bcf 100644
+--- a/src/ref/nr_frame.c
++++ b/src/ref/nr_frame.c
+@@ -1332,6 +1332,7 @@ struct nr_frame {
+      * afterwards, so the C can be compared against the Python block for block. */
+     unsigned char trace_want[NR_MAX_BLOCKS];
+     int trace_dump, trace_id[NR_MAX_BLOCKS], trace_half[NR_MAX_BLOCKS];
++    float blend_scale;                     /* the weights' temporal cap, 0 when the file has none */
+     /* Debug (stage 3 alignment): follow MLX-DLSS's rules where this graph follows the vendor's —
+      * the level skip from the block before the transition, the bottleneck pooled from the published
+      * split output, the decoder's 32-channel merge published. NR_MLX_RULES switches all three;
+@@ -3673,6 +3674,14 @@ nr_frame *nr_frame_open(const char *weights_path)
+     }
+     /* the graph's shape, then the six named weights `DeviceWeights` uploads before any block */
+     if (derive_structure(f)) { nr_frame_close(f); return NULL; }
++    {
++        /* the vendor's temporal blend cap is a weight of the post block, and the two networks
++         * package different ones: a host must not assume the constant (HT 0.73974609375,
++         * SMALL 0.76708984375 — nr_frame_blend_scale hands it out) */
++        const struct tensor *bs = weightf(&f->w, "block%d.layer0.blend_scale", f->post);
++        const float *value = bs ? tensor_f32(bs) : NULL;
++        if (value && bs->count > 0 && value[0] > 0.0f) f->blend_scale = value[0];
++    }
+     const struct tensor *adapter = weight(&f->w, "block0.layer0.input_adapter_weight");
+     const struct tensor *bottleneck = weightf(&f->w, "block%d.layer4.weight", f->split_trans);
+     const struct tensor *conv = weightf(&f->w, "block%d.layer0.conv_weight", f->bridge);
+@@ -3787,6 +3796,12 @@ int nr_frame_prepared(const nr_frame *f) { return f ? f->w.prepared : -1; }
+ size_t nr_frame_weights_aliased(const nr_frame *f) { return f ? f->w.aliased : 0; }
+ size_t nr_frame_weights_count(const nr_frame *f) { return f ? f->w.n : 0; }
+ int nr_frame_blocks(const nr_frame *f) { return f ? f->count : 0; }
++int nr_frame_blend_scale(const nr_frame *f, float *out)
++{
++    if (!f || !out || !(f->blend_scale > 0.0f)) return -1;
++    *out = f->blend_scale;
++    return 0;
++}
+ 
+ int nr_frame_features_masked(nr_frame *f, const float *colour, int height, int width, const float *history,
+                              const float *control_mask, const nr_frame_params *params, float *features)
+diff --git a/src/ref/nr_frame.h b/src/ref/nr_frame.h
+index 01be5ab..2b6bb8b 100644
+--- a/src/ref/nr_frame.h
++++ b/src/ref/nr_frame.h
+@@ -107,6 +107,13 @@ size_t nr_frame_weights_count(const nr_frame *frame);
+ /* The blocks the weights state: 71 for the full network, 31 for the small one. The graph's
+  * depth comes from the file, so this is the one number a host needs to tell them apart. */
+ int nr_frame_blocks(const nr_frame *frame);
++
++/* The temporal blend cap the weights carry (the post block's layer0.blend_scale): HT packages
++ * 0.73974609375, SMALL 0.76708984375, so it is not a constant. A host that runs the temporal
++ * path with nr_frame_params.blend_scale at its default should ask this after nr_frame_open and
++ * put it there, as the Python does with model.blend_scale. Returns 0 and writes it when the
++ * file has one, -1 when it does not (the default then stands). */
++int nr_frame_blend_scale(const nr_frame *frame, float *out);
+ void nr_frame_close(nr_frame *frame);
+ 
+ /* Share a host's Vulkan instance and device instead of letting libxmx create its own.
+-- 
+2.56.0.windows.1
+

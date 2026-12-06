@@ -1,0 +1,755 @@
+# route-d delta against the vendored upstream checkout (HEAD bffeede).
+# Line endings normalised to LF so the patch applies to a CRLF or LF checkout;
+# git diff -w against the same base reports the same change.
+#
+# Apply from the root of a checkout of andyvand/dlss-nr-on-vulkan @ bffeede:
+#   git apply -p1 patches/0001-route-d-delta.patch
+
+diff --git a/src/ref/nr_frame.c b/src/ref/nr_frame.c
+--- a/src/ref/nr_frame.c
++++ b/src/ref/nr_frame.c
+@@ -87,6 +87,12 @@
+     int (*abort)(void);
+     int (*sync)(int);
+     int (*submit)(void);
++    /* optional: per-pass device timestamps (xmx.h). Off unless nr_frame_profile(1) is
++     * called before the graph is recorded; a diagnostic, it costs a query per pass. */
++    int (*profile)(int);
++    void (*profile_reset)(void);
++    double (*profile_ms)(unsigned);
++    unsigned (*profile_each_count)(void);
+     int (*rec_gemm)(int, int, int, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                     unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
+     int (*rec_unary)(unsigned, int, int, int, int, unsigned, unsigned, float, unsigned, unsigned,
+@@ -199,6 +205,8 @@
+     X.global_attention_init = xmx_global_attention_init;
+     X.rec_global_attention = xmx_rec_global_attention;
+     X.buf_total_bytes = xmx_buf_total_bytes;
++    X.profile = xmx_profile; X.profile_reset = xmx_profile_reset;
++    X.profile_ms = xmx_profile_ms; X.profile_each_count = xmx_profile_each_count;
+     X.graph_capture = xmx_graph_capture; X.graph_run = xmx_graph_run; X.graph_destroy = xmx_graph_destroy;
+     return 0;
+ #else
+@@ -282,6 +290,10 @@
+     BIND(global_attention_init, "xmx_global_attention_init");
+     BIND(rec_global_attention, "xmx_rec_global_attention");
+     X.buf_total_bytes = nr_dl_sym(X.handle, "xmx_buf_total_bytes");
++    X.profile = nr_dl_sym(X.handle, "xmx_profile");
++    X.profile_reset = nr_dl_sym(X.handle, "xmx_profile_reset");
++    X.profile_ms = nr_dl_sym(X.handle, "xmx_profile_ms");
++    X.profile_each_count = nr_dl_sym(X.handle, "xmx_profile_each_count");
+     BIND(graph_capture, "xmx_graph_capture"); BIND(graph_run, "xmx_graph_run");
+     BIND(graph_destroy, "xmx_graph_destroy");
+     return 0;
+@@ -1366,6 +1378,7 @@
+         /* NR_INPUT_VIEW: the half features built in the graph's mapped input itself (1), or
+          * on the host and copied in (0) — `nr_daemon.process_connection`'s choice */
+         int input_view;
++        int features_vram;   /* NR_FEATURES_VRAM: the features go to a device-local buffer (a probe) */
+     } opt;
+     int min_extent;                        /* the network's floor for this extent's plan */
+     int head_stride;                       /* floats per pixel in what run_graph returns */
+@@ -2716,8 +2729,15 @@
+     /* separate names keep a captured graph's addresses valid across NR_INPUT_FP16 */
+     int source16;
+     if (f->opt.input_fp16) {
+-        NAMED(half_in, "features_host16", pixels * 16 * 2);
+-        source16 = half_in;
++        if (f->opt.features_vram) {
++            /* NR_FEATURES_VRAM: the graph reads a device-local buffer instead of host memory;
++             * run_graph uploads the host-built features into it (LOG 48's threshold probe) */
++            NAMED(features16, "features16", pixels * 16 * 2);
++            source16 = features16;
++        } else {
++            NAMED(half_in, "features_host16", pixels * 16 * 2);
++            source16 = half_in;
++        }
+     } else {
+         NAMED(source, "features", pixels * 16 * 4);
+         NAMED(features16, "features16", pixels * 16 * 2);
+@@ -2973,6 +2993,89 @@
+ static int prepare_extent(struct nr_frame *f, int H, int W);
+ static void network_extent(int height, int width, int minimum, int *network_height, int *network_width);
+ 
++/* ------------------------------------------------------------------------- */
++/* NR_PROFILE: per-pass device timestamps (a diagnostic, not a shipping path)  */
++/* ------------------------------------------------------------------------- */
++static int g_prof_want;
++static int g_prof_state;   /* 0 not tried, 1 on, -1 the runtime refused, -2 no profile entry */
++/* Host-side stage times, same switch: where the frame goes when it is not on the GPU. */
++static double g_hs_decode, g_hs_resample, g_hs_features, g_hs_graph, g_hs_compose, g_hs_noise;
++static long g_hs_frames;
++
++static double nr_now_ms(void)
++{
++#if defined(_WIN32)
++    LARGE_INTEGER c, f;
++    QueryPerformanceCounter(&c);
++    QueryPerformanceFrequency(&f);
++    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
++#endif
++}
++
++/* Ask for the timestamps. They are written while the graph is recorded, so the request is
++ * applied by prepare_extent, before the recording pass; calling it after the graph exists
++ * only affects the next extent. */
++int nr_frame_profile(int on)
++{
++    g_prof_want = on ? 1 : 0;
++    return 0;
++}
++
++/* One line, the per-family device time of the frames since the last call, then reset.
++ * Families are libxmx's PK_*: 0 gemm, 1 tiled, 2 staged, 3 unary, 4 row, 5 history,
++ * 6 copy. Returns the length written (0 when profiling is off or nothing ran). */
++size_t nr_frame_profile_text(char *buf, size_t n)
++{
++    if (!buf || !n) return 0;
++    buf[0] = 0;
++    if (!g_prof_want) return 0;
++    if (!X.profile_ms) {
++        int wrote = snprintf(buf, n, "prof: no profile entry (state=%d)", g_prof_state);
++        return wrote > 0 ? (size_t)wrote : 0;
++    }
++    /* a kind is family * 32 + subkind (libxmx's stamp()), so the family is the quotient */
++    double family[7] = { 0, 0, 0, 0, 0, 0, 0 };
++    unsigned top_kind[6] = { 0, 0, 0, 0, 0, 0 };
++    double top_ms[6] = { 0, 0, 0, 0, 0, 0 };
++    double total = 0.0;
++    for (unsigned k = 0; k < 256; k++) {
++        double v = X.profile_ms(k);
++        if (!(v > 0.0)) continue;
++        unsigned fam = k / 32u;
++        if (fam < 7) family[fam] += v;
++        total += v;
++        for (int i = 0; i < 6; i++) {
++            if (v > top_ms[i]) {
++                for (int j = 5; j > i; j--) { top_ms[j] = top_ms[j-1]; top_kind[j] = top_kind[j-1]; }
++                top_ms[i] = v; top_kind[i] = k;
++                break;
++            }
++        }
++    }
++    unsigned passes = X.profile_each_count ? X.profile_each_count() : 0;
++    if (total <= 0.0) {
++        int wrote = snprintf(buf, n, "prof: no timestamps yet (state=%d passes=%u)", g_prof_state, passes);
++        return wrote > 0 ? (size_t)wrote : 0;
++    }
++    double frames = g_hs_frames > 0 ? (double)g_hs_frames : 1.0;
++    int wrote = snprintf(buf, n,
++                         "prof: gemm=%.1f tiled=%.1f staged=%.1f unary=%.1f row=%.1f hist=%.1f copy=%.1f"
++                         " | pass_ms=%.1f passes=%u top=%u:%.1f,%u:%.1f"
++                         " | host dec=%.2f res=%.2f feat=%.2f noise=%.2f graph=%.2f comp=%.2f frames=%ld",
++                         family[0], family[1], family[2], family[3], family[4], family[5], family[6],
++                         total, passes, top_kind[0], top_ms[0], top_kind[1], top_ms[1],
++                         g_hs_decode / frames, g_hs_resample / frames, g_hs_features / frames,
++                         g_hs_noise / frames, g_hs_graph / frames, g_hs_compose / frames, (long)frames);
++    if (X.profile_reset) X.profile_reset();
++    g_hs_decode = g_hs_resample = g_hs_features = g_hs_graph = g_hs_compose = g_hs_noise = 0.0;
++    g_hs_frames = 0;
++    return wrote > 0 ? (size_t)wrote : 0;
++}
++
+ /* The graph for an output extent's network field. */
+ static int prepare_extent_for(struct nr_frame *f, int height, int width, int minimum)
+ {
+@@ -2998,6 +3101,10 @@
+     if (planned) { f->planning = 0; release_extent(f); return -1; }
+     size_roles(f);
+     f->planning = 0;
++    if (g_prof_want) {                            /* before the recording pass */
++        if (!X.profile) g_prof_state = -2;
++        else g_prof_state = X.profile(1) ? -1 : 1;
++    }
+     if (build(f)) { X.abort(); release_extent(f); return -1; }
+     size_t pixels = (size_t)H * W;
+     free(f->features_host); free(f->head_host); free(f->noise); free(f->rows); free(f->cols);
+@@ -3187,7 +3294,9 @@
+ {
+     int H = f->height, W = f->width;
+     if (f->noise_index != p->frame_index) {
++        double n0 = g_prof_want ? nr_now_ms() : 0.0;
+         deterministic_noise(f->noise, H, W, p->frame_index);
++        if (g_prof_want) g_hs_noise += nr_now_ms() - n0;
+         f->noise_index = p->frame_index;
+     }
+     extended_indices(f->rows, H, height);
+@@ -3231,6 +3340,11 @@
+  * mapped and NR_INPUT_VIEW allows it, else the host scratch `run_graph` then writes across. */
+ static uint16_t *input_half(struct nr_frame *f)
+ {
++    if (f->opt.features_vram) {
++        /* built in the host scratch and uploaded: the graph's input is device-local */
++        if (named_buffer(f, "features16", (size_t)f->height * f->width * 16 * 2) < 0) return NULL;
++        return (uint16_t *)f->head_host;
++    }
+     int source = named_buffer(f, "features_host16", (size_t)f->height * f->width * 16 * 2);
+     if (source < 0) return NULL;
+     return f->opt.input_view && X.buf_host_visible(source) ? (uint16_t *)X.buf_ptr(source)
+@@ -3244,7 +3358,8 @@
+ {
+     size_t pixels = (size_t)f->height * f->width;
+     int fp16 = f->opt.input_fp16, compact = f->opt.compact_head;
+-    int source = fp16 ? named_buffer(f, "features_host16", pixels * 16 * 2)
++    int source = fp16 ? named_buffer(f, f->opt.features_vram ? "features16" : "features_host16",
++                                    pixels * 16 * 2)
+                       : named_buffer(f, "features", pixels * 16 * 4);
+     int head = compact ? named_buffer(f, "head4", pixels * 4 * 4) : named_buffer(f, "head", pixels * 16 * 4);
+     if (source < 0 || head < 0 || (!features && !fp16)) {
+@@ -3625,6 +3740,7 @@
+      * the host reads. The same bytes; =0 restores the float32 input and sixteen columns. */
+     f->opt.input_fp16 = env_switch("NR_INPUT_FP16", 1);
+     f->opt.compact_head = env_switch("NR_COMPACT_HEAD", 1);
++    f->opt.features_vram = env_switch("NR_FEATURES_VRAM", 0);
+     /* As the daemon decides it: into the mapped input wherever it is mapped — measured and
+      * clean on the integrated GPU — except on a discrete card under Windows, where on the
+      * B580 the features built into the mapped half buffer came back through the graph as
+@@ -4021,12 +4137,16 @@
+      * NR_INPUT_FP16, the graph, and the head cropped to the colour's extent. */
+     uint16_t *half_in = f->opt.input_fp16 ? input_half(f) : NULL;
+     if (f->opt.input_fp16 && !half_in) FAILF("graph buffers are missing");
++    double ht0 = g_prof_want ? nr_now_ms() : 0.0;
+     if (features_into(f, colour, height, width, history, control_mask, params,
+                       half_in ? NULL : f->features_host, half_in)) return -1;
++    double ht1 = g_prof_want ? nr_now_ms() : 0.0;
+     const float *wide = run_graph(f, half_in ? NULL : f->features_host);
+     if (!wide) return -1;
++    double ht2 = g_prof_want ? nr_now_ms() : 0.0;
+     ptrdiff_t hx = f->head_stride, hy = (ptrdiff_t)f->width * hx;
+     crop_head(wide, hy, hx, height, width, head);
++    if (g_prof_want) { g_hs_features += ht1 - ht0; g_hs_graph += ht2 - ht1; }
+     return 0;
+ }
+ 
+@@ -4052,6 +4172,10 @@
+     /* scratch, grown as the extents need */
+     float *whole, *colour, *inner, *history_inner, *head, *composed;
+     size_t whole_cap, colour_cap, inner_cap, history_cap, head_cap, composed_cap;
++    /* the separable resample's rows-first buffer, kept: a fresh 6.6 MB malloc every frame
++     * costs page faults, and the pass was 3.8 ms of a 20 ms frame (LOG 33) */
++    float *resmid;
++    size_t resmid_cap;
+     size_t output_cap, neural_cap, source_cap, pixels_cap;
+ };
+ 
+@@ -4093,7 +4217,7 @@
+     if (!live) return;
+     free(live->output); free(live->source); free(live->pixels); free(live->neural);
+     free(live->whole); free(live->colour); free(live->inner); free(live->history_inner);
+-    free(live->head); free(live->composed);
++    free(live->head); free(live->composed); free(live->resmid);
+     free(live);
+ }
+ 
+@@ -4167,7 +4291,18 @@
+ 
+ /* `nr_daemon.resample` for RGB: the area mean when the target divides the source and is
+  * smaller, else the separable bilinear, rows first (`nr_image.bilinear`). */
+-static int live_resample(const float *source, int height, int width, int th, int tw, float *out)
++static int live_resample(const float *source, int height, int width, int th, int tw, float *out,
++                         float **scratch, size_t *scratch_cap);
++static int live_resample_timed(const float *source, int height, int width, int th, int tw, float *out,
++                               float **scratch, size_t *scratch_cap)
++{
++    double t0 = g_prof_want ? nr_now_ms() : 0.0;
++    int rc = live_resample(source, height, width, th, tw, out, scratch, scratch_cap);
++    if (g_prof_want) g_hs_resample += nr_now_ms() - t0;
++    return rc;
++}
++static int live_resample(const float *source, int height, int width, int th, int tw, float *out,
++                         float **scratch, size_t *scratch_cap)
+ {
+     if (th == height && tw == width) {
+         memcpy(out, source, (size_t)height * width * 3 * sizeof(float));
+@@ -4181,9 +4316,19 @@
+     int count = th > tw ? th : tw;
+     int32_t *low = malloc((size_t)count * 2 * sizeof(int32_t));
+     float *weight = malloc((size_t)count * sizeof(float));
+-    float *middle = th != height && tw != width ? malloc((size_t)th * width * 3 * sizeof(float)) : NULL;
++    /* the rows-first buffer is the session's, not a fresh allocation: see struct nr_frame_live */
++    float *middle = NULL;
++    if (th != height && tw != width) {
++        if (scratch && scratch_cap) {
++            if (live_grow(scratch, scratch_cap, (size_t)th * width * 3)) { free(low); free(weight); return -1; }
++            middle = *scratch;
++        } else {
++            middle = malloc((size_t)th * width * 3 * sizeof(float));
++        }
++    }
+     if (!low || !weight || (th != height && tw != width && !middle)) {
+-        free(low); free(weight); free(middle);
++        free(low); free(weight);
++        if (!scratch) free(middle);
+         return -1;
+     }
+     int32_t *high = low + count;
+@@ -4200,7 +4345,8 @@
+         nr_resize_axis(current, (ptrdiff_t)width * 3, 3, 1, (size_t)th, (size_t)tw, 3, 1, low, high,
+                        weight, out);
+     }
+-    free(low); free(weight); free(middle);
++    free(low); free(weight);
++    if (!scratch) free(middle);
+     return 0;
+ }
+ 
+@@ -4219,7 +4365,9 @@
+     bgra = bgra != 0;
+     size_t pixels_whole = (size_t)width * height;
+     if (live_grow(&live->whole, &live->whole_cap, pixels_whole * 3)) FAILF("out of memory");
++    double hs0 = g_prof_want ? nr_now_ms() : 0.0;
+     nr_decode8(pixels, pixels_whole, bgra, live->whole);
++    if (g_prof_want) g_hs_decode += nr_now_ms() - hs0;
+ 
+     /* Letterbox.region, keyed on the swapchain */
+     if (s.letterbox) {
+@@ -4254,7 +4402,8 @@
+     const float *inner = colour;
+     if (inner_width != active_width || inner_height != active_height) {
+         if (live_grow(&live->inner, &live->inner_cap, inner_pixels * 3)
+-            || live_resample(colour, active_height, active_width, inner_height, inner_width, live->inner))
++            || live_resample_timed(colour, active_height, active_width, inner_height, inner_width, live->inner,
++                                    &live->resmid, &live->resmid_cap))
+             FAILF("out of memory");
+         inner = live->inner;
+     }
+@@ -4277,8 +4426,8 @@
+             history_full = live->output;
+             if (inner_width != active_width || inner_height != active_height) {
+                 if (live_grow(&live->history_inner, &live->history_cap, inner_pixels * 3)
+-                    || live_resample(live->output, active_height, active_width, inner_height, inner_width,
+-                                     live->history_inner))
++                    || live_resample_timed(live->output, active_height, active_width, inner_height, inner_width,
++                                     live->history_inner, &live->resmid, &live->resmid_cap))
+                     FAILF("out of memory");
+                 history_inner = live->history_inner;
+             } else {
+@@ -4303,6 +4452,7 @@
+         return -1;
+     }
+     if (answer != pixels) memcpy(answer, pixels, pixels_whole * 4);
++    double hc0 = g_prof_want ? nr_now_ms() : 0.0;
+     if (nr_frame_compose_encode_neural(live->frame, live->head, inner_height, inner_width, colour,
+                                        active_height, active_width, history_full, history_previous, NULL,
+                                        &p, live->composed, answer, width, top, left, bgra,
+@@ -4311,6 +4461,7 @@
+         return -1;
+     }
+ 
++    if (g_prof_want) { g_hs_compose += nr_now_ms() - hc0; g_hs_frames++; }
+     if (report) {
+         double change = 0.0;
+         size_t counted = 0;
+diff --git a/src/ref/nr_frame.h b/src/ref/nr_frame.h
+--- a/src/ref/nr_frame.h
++++ b/src/ref/nr_frame.h
+@@ -114,6 +114,15 @@
+  * put it there, as the Python does with model.blend_scale. Returns 0 and writes it when the
+  * file has one, -1 when it does not (the default then stands). */
+ int nr_frame_blend_scale(const nr_frame *frame, float *out);
++
++/* Per-pass device timestamps, for a host that wants to know where a frame's milliseconds go.
++ * Call nr_frame_profile(1) before the first frame; the timestamps are written while the graph
++ * is recorded, so a later call only affects the next extent. It costs a query per pass, so it
++ * is a diagnostic. nr_frame_profile_text formats the families (gemm, tiled, staged, unary,
++ * row, docs, copy) since the previous call and resets; returns 0 when nothing was measured. */
++int nr_frame_profile(int on);
++size_t nr_frame_profile_text(char *buf, size_t n);
++
+ void nr_frame_close(nr_frame *frame);
+ 
+ /* Share a host's Vulkan instance and device instead of letting libxmx create its own.
+diff --git a/src/gpu/libxmx.c b/src/gpu/libxmx.c
+--- a/src/gpu/libxmx.c
++++ b/src/gpu/libxmx.c
+@@ -16,6 +16,14 @@
+ #include <string.h>
+ #define VK_NO_PROTOTYPES
+ #include <stddef.h>
++#if defined(_WIN32) && !defined(VK_USE_PLATFORM_WIN32_KHR)
++/* vulkan_win32.h pulls in windows.h; without LEAN_AND_MEAN that reaches rpcndr.h, whose
++ * `small` macro (it expands to char) then breaks the GEMM recorder's own `small` variable. */
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN 1
++#endif
++#define VK_USE_PLATFORM_WIN32_KHR 1   /* VkImportMemoryWin32HandleInfoKHR, for xmx_buf_import */
++#endif
+ #include <vulkan/vulkan.h>
+ #include "nr_shaders_embedded.h"
+ #include "xmx.h"
+@@ -160,6 +168,7 @@
+ 	int half_by_cast;         /* half_round's spelling, constant 1 on every pipeline (xmx_init) */
+ 	int staged_packed;        /* raw 128-bit staged operand copies, constant 2 (detect_driver_modes) */
+ 	int portable_packed;      /* the portable GEMM's 16-byte A fetch, constant 3 (detect_driver_modes) */
++	int staged_walk_y;        /* the staged GEMM's column-first block walk, constant 4 (detect_driver_modes) */
+ 	int half_bits;            /* ... or the bits by hand, where both spellings are folded */
+ 	int preserve16;           /* float16 subnormals kept: DenormPreserve 16 on every module (xmx_init) */
+ 	int preserve64;           /* DenormPreserve 64 goes with it, which 32_BIT_ONLY requires (xmx_init) */
+@@ -606,14 +615,15 @@
+ 	if (g_cancel) FAIL("cancelled", 0);
+ 	/* Every pipeline also gets constant 1, half_round's spelling (publish.glsl), constant 2,
+ 	 * the staged kernel's packed operand copies (gemm_staged.comp), and constant 3, the
+-	 * portable GEMM's packed A fetch (gemm_portable.comp). All three are fixed in
+-	 * detect_driver_modes; a shader that does not declare one ignores its entry. */
+-	VkSpecializationMapEntry entries[6];
+-	unsigned char data[48];
++	 * portable GEMM's packed A fetch (gemm_portable.comp), and constant 4, the staged GEMM's
++	 * block walk (gemm_staged.comp). All four are fixed in detect_driver_modes; a shader
++	 * that does not declare one ignores its entry. */
++	VkSpecializationMapEntry entries[7];
++	unsigned char data[52];
+ 	uint32_t count = 0, size = 0;
+ 	if (specialization) {
+-		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 3
+-		    || specialization->dataSize > sizeof data - 3 * sizeof(VkBool32))
++		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 4
++		    || specialization->dataSize > sizeof data - 4 * sizeof(VkBool32))
+ 			FAIL("specialization too large", 0);
+ 		count = specialization->mapEntryCount;
+ 		size = (uint32_t)specialization->dataSize;
+@@ -632,6 +642,10 @@
+ 	entries[count++] = (VkSpecializationMapEntry){ .constantID = 3, .offset = size, .size = sizeof ppacked };
+ 	memcpy(data + size, &ppacked, sizeof ppacked);
+ 	size += sizeof ppacked;
++	VkBool32 walk = g.staged_walk_y ? VK_TRUE : VK_FALSE;
++	entries[count++] = (VkSpecializationMapEntry){ .constantID = 4, .offset = size, .size = sizeof walk };
++	memcpy(data + size, &walk, sizeof walk);
++	size += sizeof walk;
+ 	VkSpecializationInfo constants = { .mapEntryCount = count, .pMapEntries = entries,
+ 					   .dataSize = size, .pData = data };
+ 	size_t len = 0;
+@@ -1047,6 +1061,7 @@
+ 	g.half_by_cast = 0;
+ 	g.half_bits = 0;
+ 	g.moltenvk = 0;
++	g.staged_walk_y = 0;
+ 	if (api_version >= VK_API_VERSION_1_2) {
+ 		VkPhysicalDeviceDriverProperties driver = {
+ 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+@@ -1076,6 +1091,9 @@
+ 		if (driver.driverID == VK_DRIVER_ID_MESA_RADV)
+ 			g.half_bits = 1;
+ 		g.moltenvk = driver.driverID == VK_DRIVER_ID_MOLTENVK;
++		/* Intel's Windows driver starts a dispatch with Y fastest (gemm_staged.comp's
++		 * STAGED_WALK_Y); Mesa and the rest start with X, which is what the shader assumes. */
++		g.staged_walk_y = driver.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+ 		/* Under MoltenVK the Metal compiler of the GPU beneath decides, and on an Intel Mac's
+ 		 * AMD or Intel GPU it folds both spellings to x (a Vega 64 and a UHD 630, macOS 15:
+ 		 * 99.8 % of a million values unrounded either way), so the rounding is done on the
+@@ -1117,6 +1135,15 @@
+ 		else if (!strcmp(ppacked, "0")) g.portable_packed = 0;
+ 		else fprintf(stderr, "libxmx: XMX_PORTABLE_PACKED=%s is neither 0 nor 1; keeping %d\n",
+ 			     ppacked, g.portable_packed);
++	}
++	/* XMX_STAGED_WALK_Y=0|1 sets the staged GEMM's block walk on any driver, to compare
++	 * the two with identical SPIR-V. Only which workgroup computes a block changes. */
++	const char *walk = getenv("XMX_STAGED_WALK_Y");
++	if (walk && *walk) {
++		if (!strcmp(walk, "1")) g.staged_walk_y = 1;
++		else if (!strcmp(walk, "0")) g.staged_walk_y = 0;
++		else fprintf(stderr, "libxmx: XMX_STAGED_WALK_Y=%s is neither 0 nor 1; keeping %d\n",
++			     walk, g.staged_walk_y);
+ 	}
+ 	g.preserve16 = 0;
+ 	g.preserve64 = 0;
+@@ -1326,6 +1353,11 @@
+ 	vkEnumerateDeviceExtensionProperties(g.pd, NULL, &nde, de);
+ 	g.coopmat = has_extension(de, nde, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+ 	int subset = has_extension(de, nde, "VK_KHR_portability_subset");
++	/* xmx_buf_import: a Direct3D 12 resource's NT handle arriving as VkDeviceMemory */
++	int win32_external_ok = 0;
++#if defined(_WIN32)
++	win32_external_ok = has_extension(de, nde, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
++#endif
+ 	int explicit_ext = has_extension(de, nde, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+ 	/* XMX_PIPELINE_STATS: the compiler's own account of each pipeline (build_pipeline_spec),
+ 	 * through VK_KHR_pipeline_executable_properties where the device has it */
+@@ -1362,11 +1394,17 @@
+ 		g.int8 = have12.shaderInt8 && have12.storageBuffer8BitAccess;
+ 	}
+ 	g.staged_ok = g.coopmat && !g.portable && g.explicit_layout;
+-	const char *ext[4]; uint32_t next = 0;
++	const char *ext[6]; uint32_t next = 0;
+ 	if (g.coopmat) ext[next++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+ 	if (g.explicit_layout) ext[next++] = VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME;
+ 	if (subset) ext[next++] = "VK_KHR_portability_subset";   /* required when offered */
+ 	if (stats) ext[next++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
++#if defined(_WIN32)
++	if (win32_external_ok) ext[next++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
++	/* the D3D12 fence handoff needs its own extension: vkImportSemaphoreWin32HandleKHR */
++	if (has_extension(de, nde, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME))
++		ext[next++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
++#endif
+ 
+ 	VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, .cooperativeMatrix = VK_TRUE };
+@@ -1409,8 +1447,14 @@
+ 	/* bufferDeviceAddress lets the resident path pass operands as 64-bit pointers in
+ 	 * push constants, so a whole block of dispatches records into one command buffer
+ 	 * without a descriptor pool. scalarBlockLayout matches the shaders' layout. */
++	/* A Direct3D 12 fence is a timeline in Vulkan's eyes (xmx_fence_import), so the feature
++	 * is needed wherever the device offers it. */
++	VkPhysicalDeviceVulkan12Features have12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
++	VkPhysicalDeviceFeatures2 q12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12 };
++	vkGetPhysicalDeviceFeatures2(g.pd, &q12);
+ 	VkPhysicalDeviceVulkan12Features v12 = {
+ 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
++		.timelineSemaphore = have12.timelineSemaphore ? VK_TRUE : VK_FALSE,
+ 		.pNext = g.explicit_layout ? (void *)&wm
+ 		       : (g.pin32 & 1) ? (void *)&v13 : (g.coopmat ? (void *)&cm : NULL),
+ 		.vulkanMemoryModel = VK_TRUE, .vulkanMemoryModelDeviceScope = VK_TRUE, .shaderFloat16 = VK_TRUE,
+@@ -1873,6 +1917,193 @@
+ }
+ 
+ int xmx_buf_create(unsigned long long bytes) { return xmx_buf_create_kind(bytes, 0); }
++
++/* A buffer whose memory belongs to a Direct3D 12 resource: the NT handle of a resource the
++ * host created with D3D12_HEAP_FLAG_SHARED comes in as VkDeviceMemory, dedicated to a new
++ * VkBuffer. The kernels then read and write the same bytes the GPU of the other API sees —
++ * no upload, no download. It is not host visible (that is the point), so `buf_ptr` is NULL
++ * and an upload or a download on it fails.
++ *
++ * Windows only: the handle types are VK_KHR_external_memory_win32's. Returns the buffer id,
++ * or -1 with xmx_error() set. tools/interop_probe.c checks the driver accepts it.
++ */
++int xmx_buf_import(void *handle, unsigned long long bytes)
++{
++	/* the device, not the pipelines: importing is worth doing before anything is built */
++	if (!g.dev) FAIL("xmx_open has not created a device", 0);
++#if defined(_WIN32)
++	if (!handle) FAIL("xmx_buf_import needs a shared NT handle", 0);
++	int id = -1;
++	for (int i = 0; i < MAX_RBUF; i++)
++		if (!rbufs[i].live) { id = i; break; }
++	if (id < 0) FAIL("out of buffer slots", 0);
++	struct rbuf *rb = &rbufs[id];
++	VkExternalMemoryBufferCreateInfo eb = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT };
++	VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb,
++		.size = bytes ? bytes : 4,
++		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
++			 | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
++	VkResult r = vkCreateBuffer(g.dev, &bi, NULL, &rb->b);
++	if (r) FAIL("vkCreateBuffer (import)", r);
++	VkMemoryRequirements mr;
++	vkGetBufferMemoryRequirements(g.dev, rb->b, &mr);
++	uint32_t mt = memtype_device(mr.memoryTypeBits);
++	if (mt == UINT32_MAX) {
++		vkDestroyBuffer(g.dev, rb->b, NULL);
++		*rb = (struct rbuf){ 0 };
++		FAIL("no device-local memory type for an imported buffer", 0);
++	}
++	VkMemoryDedicatedAllocateInfo ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++		.buffer = rb->b };
++	VkImportMemoryWin32HandleInfoKHR imp = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
++		.pNext = &ded, .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT, .handle = handle };
++	VkMemoryAllocateFlagsInfo fl = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
++		.pNext = &imp, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
++	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
++		.allocationSize = mr.size, .memoryTypeIndex = mt };
++	r = vkAllocateMemory(g.dev, &ai, NULL, &rb->m);
++	if (r) {
++		vkDestroyBuffer(g.dev, rb->b, NULL);
++		*rb = (struct rbuf){ 0 };
++		FAIL("vkAllocateMemory (import D3D12 handle)", r);
++	}
++	r = vkBindBufferMemory(g.dev, rb->b, rb->m, 0);
++	if (r) {
++		vkFreeMemory(g.dev, rb->m, NULL);
++		vkDestroyBuffer(g.dev, rb->b, NULL);
++		*rb = (struct rbuf){ 0 };
++		FAIL("vkBindBufferMemory (import)", r);
++	}
++	rb->mapped = 0; rb->p = NULL;
++	VkBufferDeviceAddressInfo ba = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = rb->b };
++	rb->addr = vkGetBufferDeviceAddress(g.dev, &ba);
++	rb->size = bi.size;
++	rb->live = 1;
++	return id;
++#else
++	(void)handle; (void)bytes;
++	FAIL("xmx_buf_import is Windows only (VK_KHR_external_memory_win32)", 0);
++#endif
++}
++
++/* A Direct3D 12 fence, as a Vulkan semaphore. The two APIs share the fence through the
++ * handle D3D12_FENCE_FLAG_SHARED + CreateSharedHandle gives; Vulkan imports it with
++ * VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT and names the value it signals or
++ * waits for in VkD3D12FenceSubmitInfoKHR, exactly as vkd3d-proton does for the same handoff.
++ * Up to XMX_FENCES of them. Windows only. */
++#define XMX_FENCES 8
++static VkSemaphore fence_sem[XMX_FENCES];
++static int fence_live[XMX_FENCES];
++
++int xmx_fence_import(void *handle)
++{
++#if defined(_WIN32)
++	if (!g.dev) FAIL("xmx_open has not created a device", 0);
++	if (!handle) FAIL("xmx_fence_import needs a shared fence handle", 0);
++	int id = -1;
++	for (int i = 0; i < XMX_FENCES; i++) if (!fence_live[i]) { id = i; break; }
++	if (id < 0) FAIL("out of fence slots", 0);
++	/* the create struct is the export one: vkImportSemaphoreWin32HandleKHR then names the
++	 * handle, which is the pattern vkd3d-proton uses for the same D3D12 fence */
++	/* A Direct3D 12 fence carries values, so the Vulkan side must be a timeline semaphore;
++	 * a binary one ignores the signal value (LOG 37). */
++	VkSemaphoreTypeCreateInfo st = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
++		.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0 };
++	VkExportSemaphoreCreateInfo es = { .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
++		.pNext = &st, .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT };
++	VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &es };
++	VkResult r = vkCreateSemaphore(g.dev, &si, NULL, &fence_sem[id]);
++	if (r) FAIL("vkCreateSemaphore (external)", r);
++	PFN_vkImportSemaphoreWin32HandleKHR import = (PFN_vkImportSemaphoreWin32HandleKHR)
++		vkGetDeviceProcAddr(g.dev, "vkImportSemaphoreWin32HandleKHR");
++	if (!import) { vkDestroySemaphore(g.dev, fence_sem[id], NULL); FAIL("no vkImportSemaphoreWin32HandleKHR", 0); }
++	VkImportSemaphoreWin32HandleInfoKHR im = { .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR,
++		.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT, .handle = handle };
++	r = import(g.dev, &im);
++	if (r) { vkDestroySemaphore(g.dev, fence_sem[id], NULL); FAIL("vkImportSemaphoreWin32HandleKHR", r); }
++	fence_live[id] = 1;
++	return id;
++#else
++	(void)handle;
++	FAIL("xmx_fence_import is Windows only", 0);
++#endif
++}
++
++/* Wait until the queue is empty. The fallback for signalling the other API: the Intel driver
++ * takes a signalled value into the Vulkan semaphore but does not carry it to the Direct3D 12
++ * fence (LOG 38), so the host waits here and calls ID3D12Fence::Signal itself. */
++int xmx_wait_idle(void)
++{
++	if (!g.dev) FAIL("xmx_open has not created a device", 0);
++	qlock();
++	VkResult r = vkQueueWaitIdle(g.q);
++	qunlock();
++	if (r) FAIL("vkQueueWaitIdle", r);
++	return 0;
++}
++
++/* After the work already submitted on this queue, set the Direct3D 12 fence to `value`.
++ * Measured not to arrive on Intel's Windows driver: the semaphore's count reaches the value
++ * (xmx_fence_value reads it) while the Direct3D 12 fence stays put, so a host that needs the
++ * other side to see it must use xmx_wait_idle + its own Signal. Kept because the wait half
++ * (xmx_fence_wait) does work and other drivers may carry the signal. */
++int xmx_fence_signal(int id, unsigned long long value)
++{
++#if defined(_WIN32)
++	if (id < 0 || id >= XMX_FENCES || !fence_live[id]) FAIL("no such imported fence", 0);
++	VkTimelineSemaphoreSubmitInfo fi = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
++		.signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &value };
++	VkSemaphore sem = fence_sem[id];
++	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &fi,
++		.signalSemaphoreCount = 1, .pSignalSemaphores = &sem };
++	qlock();
++	VkResult r = vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE);
++	if (!r && getenv("XMX_FENCE_STRICT")) vkQueueWaitIdle(g.q);   /* diagnostic: force it out */
++	qunlock();
++	if (r) FAIL("vkQueueSubmit (signal D3D12 fence)", r);
++	return 0;
++#else
++	(void)id; (void)value;
++	FAIL("xmx_fence_signal is Windows only", 0);
++#endif
++}
++
++/* The semaphore's own count, which tells "the value reached Vulkan" from "it reached D3D12". */
++unsigned long long xmx_fence_value(int id)
++{
++	if (id < 0 || id >= XMX_FENCES || !fence_live[id]) return 0;
++	PFN_vkGetSemaphoreCounterValueKHR get = (PFN_vkGetSemaphoreCounterValueKHR)
++		vkGetDeviceProcAddr(g.dev, "vkGetSemaphoreCounterValueKHR");
++	if (!get) get = (PFN_vkGetSemaphoreCounterValueKHR)vkGetDeviceProcAddr(g.dev, "vkGetSemaphoreCounterValue");
++	if (!get) return 0;
++	uint64_t v = 0;
++	if (get(g.dev, fence_sem[id], &v)) return 0;
++	return (unsigned long long)v;
++}
++
++/* Hold this queue until the Direct3D 12 fence reaches `value`. The submit returns at once;
++ * the wait happens on the device, which is what a graph submit wants to chain with. */
++int xmx_fence_wait(int id, unsigned long long value)
++{
++#if defined(_WIN32)
++	if (id < 0 || id >= XMX_FENCES || !fence_live[id]) FAIL("no such imported fence", 0);
++	VkTimelineSemaphoreSubmitInfo fi = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
++		.waitSemaphoreValueCount = 1, .pWaitSemaphoreValues = &value };
++	VkSemaphore sem = fence_sem[id];
++	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &fi,
++		.waitSemaphoreCount = 1, .pWaitSemaphores = &sem, .pWaitDstStageMask = &stage };
++	qlock();
++	VkResult r = vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE);
++	qunlock();
++	if (r) FAIL("vkQueueSubmit (wait on D3D12 fence)", r);
++	return 0;
++#else
++	(void)id; (void)value;
++	FAIL("xmx_fence_wait is Windows only", 0);
++#endif
++}
+ 
+ int xmx_buf_host_visible(int id)
+ {
+diff --git a/src/gpu/xmx.h b/src/gpu/xmx.h
+--- a/src/gpu/xmx.h
++++ b/src/gpu/xmx.h
+@@ -123,6 +123,21 @@
+ unsigned xmx_specialization(void);
+ int xmx_buf_create_kind(unsigned long long bytes, int kind);
+ int xmx_buf_create(unsigned long long bytes);
++/* Windows: a buffer backed by a Direct3D 12 resource's NT handle (D3D12_HEAP_FLAG_SHARED +
++ * ID3D12Resource::CreateSharedHandle), so the kernels read and write the other API's memory.
++ * It is not host visible; returns the id, or -1 with xmx_error() set. */
++int xmx_buf_import(void *win32_handle, unsigned long long bytes);
++/* Windows: a Direct3D 12 fence (D3D12_FENCE_FLAG_SHARED + CreateSharedHandle) as a Vulkan
++ * semaphore. signal/wait take the fence value; up to 8 imported fences. */
++int xmx_fence_import(void *win32_handle);
++int xmx_fence_signal(int id, unsigned long long value);
++int xmx_fence_wait(int id, unsigned long long value);
++/* The Vulkan semaphore's count: 7 after a signal means the value reached Vulkan even if the
++ * Direct3D 12 fence did not see it. */
++unsigned long long xmx_fence_value(int id);
++/* Wait for the queue to drain: the fallback path for handing results back, where the host
++ * then signals its own Direct3D 12 fence. */
++int xmx_wait_idle(void);
+ int xmx_buf_host_visible(int id);
+ int xmx_buf_zero(int id);
+ int xmx_buf_upload(int id, const void *src, unsigned long long offset, unsigned long long bytes);
+diff --git a/src/gpu/gemm_staged.comp b/src/gpu/gemm_staged.comp
+--- a/src/gpu/gemm_staged.comp
++++ b/src/gpu/gemm_staged.comp
+@@ -84,6 +84,15 @@
+  * large, on Mesa. libxmx sets this on every driver (XMX_STAGED_PACKED=0 to compare); the
+  * loaders below stay for the operands they cannot take. */
+ layout(constant_id = 2) const bool STAGED_PACKED = false;
++/* Which block a workgroup computes, read from the order the driver starts them. Mesa walks a
++ * dispatch with X fastest, so the N/32 column blocks of one row block start together and
++ * share its A rows in the cache. Intel's Windows driver walks Y fastest: every row block of
++ * column 0, then every one of column 1, so a row block's A came from memory once per column
++ * block, four times at N = 128, and the short-K GEMMs, which wait on memory, ran at half
++ * Mesa's speed. Set, a workgroup's place in that walk is taken column first instead. Only
++ * which workgroup computes a block changes, so the bytes are the same. libxmx sets it on
++ * Intel's Windows driver (XMX_STAGED_WALK_Y=0|1 to compare). Upstream, 2026-11-04. */
++layout(constant_id = 4) const bool STAGED_WALK_Y = false;
+ 
+ layout(push_constant, scalar) uniform Push {
+     HalfBuf a, b; FloatBuf c, d;
+@@ -125,7 +134,11 @@
+ #include "qkv_epilogue.glsl"
+ 
+ void main() {
+-    uint row = gl_WorkGroupID.y * BM, col = gl_WorkGroupID.x * BN;
++    /* STAGED_WALK_Y: the driver starts workgroups Y fastest, so take this one's place in a
++     * column-first walk instead; the (row, col) block it computes is unchanged. */
++    uint walk = gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.x;
++    uint row = (STAGED_WALK_Y ? walk / gl_NumWorkGroups.x : gl_WorkGroupID.y) * BM;
++    uint col = (STAGED_WALK_Y ? walk % gl_NumWorkGroups.x : gl_WorkGroupID.x) * BN;
+     /* The last block may be partial: its rows past M read the last real row, so nothing
+      * is read out of bounds, and are never stored. A real row's arithmetic is the same. */
+     bool partial = row + BM > pc.m;

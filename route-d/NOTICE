@@ -1,0 +1,23 @@
+route-d — DLSS 5 neural rendering on Intel Arc through a DirectX 12 Present hook
+
+This subtree is a modification of the DLSS-NR on Intel project (Apache License 2.0),
+https://github.com/uzbekunknown/dlss-nr-on-intel , developed against a checkout of
+https://github.com/andyvand/dlss-nr-on-vulkan at commit bffeede.
+
+The vendored checkout's C frame library (src/ref/nr_frame.c) and the libxmx runtime
+are that project's work. What this tree adds on top of it is published as
+patches/0001-route-d-delta.patch and covers, in five files:
+
+  src/ref/nr_frame.c      per-pass device timestamps when NR_PROFILE is on, a
+                          device-local features probe (NR_FEATURES_VRAM)
+  src/ref/nr_frame.h      the profiler's public entry points
+  src/gpu/libxmx.c        xmx_profile*, and the staged GEMM's block walk
+  src/gpu/xmx.h           the profiler's entry points
+  src/gpu/gemm_staged.comp  STAGED_WALK_Y: a column-first block walk for drivers
+                          that start workgroups Y fastest (Intel on Windows)
+
+Everything else in this subtree — the Present/queue hook, the injector, the
+harnesses under tools/, the gate, and the log — is this project's own work, and is
+offered under the same Apache-2.0 terms.
+
+Model weights, NVIDIA DLLs and Intel runtime binaries are not part of this tree.

@@ -1,0 +1,41 @@
+# Build outputs
+build*/
+tmp-*/
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# Model weights and any binary asset (never publish; get them from the upstream release)
+small/
+weights/
+*.safetensors
+*.ckpt
+*.onnx
+*.bin
+
+# Frame captures, screenshots and logs
+*.bmp
+*.png
+*.jpg
+*.log
+*.trace
+*.jsonl
+
+# Separate checkouts inside this tree
+upstream/
+mlx-dlss/
+
+# Python / editor / OS
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini
+*.bak*
+*.orig
+*.out

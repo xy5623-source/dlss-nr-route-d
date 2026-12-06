@@ -1,0 +1,24 @@
+# bridge-hashes.txt -- recorded outputs of bridge_gemm.exe on Intel Arc B580 (2026-10-29).
+#
+# Two kinds of input, deliberately:
+#   exact  values are multiples of 1/256 and the result is exactly representable, so every
+#          backend has to produce the same bits -- an identity check.
+#   rand   arbitrary reals, so fp16 rounds the inputs and the accumulation order shows up.
+#          Here the backends do NOT agree, and are not supposed to: both are fp32-accurate
+#          (rms ~1e-7 against a double reference), they just round differently.
+#
+# Re-check on another vendor with:
+#   bridge_gemm.exe <vulkan|d3d12> <M> <N> <K> <iters> [rand]
+# and compare the rms/cond columns, not just the hash.
+#
+# format: backend  inputs  M N K  hash              rms        cond
+vulkan  exact  256 256 256      9ace64681f0ecb4c  0.000e+00  0.000e+00
+d3d12   exact  256 256 256      9ace64681f0ecb4c  0.000e+00  0.000e+00
+vulkan  exact  1024 1024 1024   6819d0926e36e44c  0.000e+00  0.000e+00
+d3d12   exact  1024 1024 1024   6819d0926e36e44c  0.000e+00  0.000e+00
+vulkan  rand   256 256 256      9361d5e696b18230  7.422e-08  5.006e-08
+d3d12   rand   256 256 256      6cd332684b7b50d2  2.777e-07  2.084e-07
+vulkan  rand   1024 1024 1024   af89fbdd093b7e11  1.444e-07  9.033e-08
+d3d12   rand   1024 1024 1024   aec6c5e058be75b4  5.657e-07  2.777e-07
+# timing, same runs: vulkan 0.46 ms, d3d12 15.6-16.2 ms at 1024^3 (34x);
+#                   vulkan 0.033 ms, d3d12 0.32-0.34 ms at 256^3 (about 10x).

@@ -1,0 +1,54 @@
+#version 450
+// features_gpu.comp — the CPU feature builder as a compute pass, for the bit-for-bit test.
+// packHalf2x16 flushes the subnormal half results the builder keeps (5 of 32768 values in
+// the first run), so f2h() rounds by hand: nearest even, subnormals included.
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Colour { float colour[]; };
+layout(binding = 1) readonly buffer History { float history[]; };
+layout(binding = 2) readonly buffer Noise { float noise[]; };
+layout(binding = 3) writeonly buffer Out16 { uint out16[]; };   // 8 words per pixel
+layout(push_constant) uniform Push { uint width; uint height; float c0; float c1; float c2; float c3; float c4; } pc;
+
+uint f2h(float x) {
+    uint f = floatBitsToUint(x);
+    uint s = (f >> 16) & 0x8000u;
+    int e = int((f >> 23) & 0xffu) - 112;   // unbiased + 15
+    uint m = f & 0x7fffffu;
+    if (e >= 31) return s | ((m == 0u) ? 0x7c00u : 0x7e00u);
+    if (e <= 0) {
+        if (e < -10) return s;
+        m |= 0x800000u;
+        int shift = 14 - e;
+        uint hv = m >> shift;
+        uint rem = m & ((1u << shift) - 1u);
+        uint halfbit = 1u << (shift - 1);
+        if (rem > halfbit || (rem == halfbit && (hv & 1u) != 0u)) hv++;
+        return s | hv;
+    }
+    uint hv = (uint(e) << 10) | (m >> 13);
+    uint rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hv & 1u) != 0u)) hv++;
+    return s | hv;
+}
+
+float h1(float x) { return unpackHalf2x16(f2h(x)).x; }
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    uint count = pc.width * pc.height;
+    if (p >= count) return;
+    vec3 rgb = vec3(colour[p * 3u], colour[p * 3u + 1u], colour[p * 3u + 2u]);
+    vec3 was = vec3(history[p * 3u], history[p * 3u + 1u], history[p * 3u + 2u]);
+    vec3 noi = vec3(noise[p * 3u], noise[p * 3u + 1u], noise[p * 3u + 2u]);
+    float v[16];
+    for (int c = 0; c < 3; ++c) {
+        v[c] = noi[c];
+        v[4 + c] = h1(h1(h1(rgb[c]) - 0.5) * 0.125);
+        v[7 + c] = h1(h1(h1(was[c]) - 0.5) * 0.125);
+    }
+    v[3] = 1.0;
+    v[10] = pc.c0; v[11] = pc.c1; v[12] = pc.c2; v[13] = pc.c3; v[14] = pc.c4;
+    v[15] = 0.0;
+    for (int w = 0; w < 8; ++w)
+        out16[p * 8u + uint(w)] = f2h(v[w * 2]) | (f2h(v[w * 2 + 1]) << 16);
+}
